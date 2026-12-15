@@ -39575,6 +39575,7 @@ L_81E9B1C:
  c->x[8]=(u64)(RD64((c->x[20]+1048)));
 L_81E9B24:
  c->x[1]=(u64)(c->x[21]+24);
+ if((i64)(c->x[8]-c->x[1])<0) goto L_81E9B54; /* PATCH: empty queue, nothing to erase */
  c->x[2]=(u64)(subs64(c,c->x[8],c->x[1]));
  c->x[9]=(u64)((0|0xAAAAAAAAAAAAAAAAull));
  c->x[8]=(u64)((u64)((i64)((u64)c->x[2]<<0)>>3));

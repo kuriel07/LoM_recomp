@@ -1,5 +1,4 @@
 #include "cpu.h"
-#include <stdio.h>
 void F_A73E250(CPU* RESTRICT c, u64 e);
 void F_AA85210(CPU* RESTRICT c, u64 e);
 void F_AA857D0(CPU* RESTRICT c, u64 e);
@@ -3669,14 +3668,7 @@ L_AA86ED4:
  c->x[8]=(u64)(RD64((c->x[8]+2216)));
  c->x[8]=(u64)(RD64((c->x[8])));
  if((c->x[8]==0)) goto L_AA86EE8;
- { u64 t_=c->x[8]; c->x[30]=178810600; 
- fprintf(stderr,
-    "[THREAD DEBUG] callback=%016llx x0=%016llx x1=%016llx x2=%016llx\n",
-    (unsigned long long)t_,
-    (unsigned long long)c->x[0],
-    (unsigned long long)c->x[1],
-    (unsigned long long)c->x[2]);
- CALLDYN(t_); if(UNLIKELY(c->pc!=178810600)) return; }
+ { u64 t_=c->x[8]; c->x[30]=178810600; CALLDYN(t_); if(UNLIKELY(c->pc!=178810600)) return; }
 L_AA86EE8:
  { u64 a_=c->x[31]+16; u64 v1_=RD64(a_), v2_=RD64(a_+8); c->x[29]=(u64)(v1_); c->x[30]=(u64)(v2_);  }
  { u64 a_=c->x[31]; c->x[19]=(u64)(RD64(a_)); c->x[31]=(u64)(a_+(u64)(i64)32); }
