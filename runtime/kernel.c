@@ -773,10 +773,30 @@ extern KShmem* kshmem_new(u64 size, const char* name);
 
 static void swr_svc_(CPU* c, u32 imm);
 
+/* SWR_SVCPROF=1: every 5 s each thread prints where it spent its time inside SVCs (top 5 by total time).
+   Waiting counts too, so a thread that sleeps 5 ms and then waits 40 ms for a worker shows both. */
+typedef struct { u64 n, ns, max; const char* sess; } SvcProf;
+static __thread SvcProf tl_sp[128]; static __thread u64 tl_sp_t0;
+static int g_sp=-1;
+static void svcprof_report(u64 now){
+  KThread* t=kthread_cur(); double win=(double)(now-tl_sp_t0)/1e6; int shown=0; char buf[600]; int o=0; u64 tot=0;
+  for(int i=0;i<128;i++) tot+=tl_sp[i].ns;
+  for(int k=0;k<5;k++){ int b=-1; u64 bn=2000000; for(int i=0;i<128;i++) if(tl_sp[i].ns>bn){ bn=tl_sp[i].ns; b=i; }
+    if(b<0) break; SvcProf* p=&tl_sp[b];
+    o+=snprintf(buf+o,sizeof buf-o," | svc %02x: %llu calls, %.1f ms total, %.2f avg, %.1f max%s%s%s",b,(unsigned long long)p->n,(double)p->ns/1e6,(double)p->ns/1e6/(double)p->n,(double)p->max/1e6,p->sess?" (":"",p->sess?p->sess:"",p->sess?")":"");
+    p->ns=0; shown++; if(o>(int)sizeof buf-160) break; }
+  if(shown) LOG("svcprof: thread %llu, %.0f ms window, %.0f ms inside SVCs%s\n",(unsigned long long)(t? t->id : 0),win,(double)tot/1e6,buf);
+  memset(tl_sp,0,sizeof tl_sp); tl_sp_t0=now; }
+
 void swr_svc(CPU* c, u32 imm){
   u64 a0=c->x[0],a1=c->x[1],a2=c->x[2];
   u64 a3=c->x[3];
+  if(g_sp<0) g_sp= getenv("SWR_SVCPROF")? 1 : 0;
+  u64 sp_t=0; const char* sp_s=NULL;
+  if(g_sp){ sp_t=plat_ns(); if(imm==0x21){ KObj* ko=h_get((u32)a0); sp_s= ko&&ko->name? ko->name : "?"; } }
   swr_svc_(c,imm);
+  if(g_sp){ u64 now=plat_ns(); SvcProf* p=&tl_sp[imm&127]; u64 d=now-sp_t; p->n++; p->ns+=d; if(d>p->max){ p->max=d; if(sp_s) p->sess=sp_s; }
+    if(!tl_sp_t0) tl_sp_t0=sp_t; else if(now-tl_sp_t0>=5000000000ull) svcprof_report(now); }
   { KThread* t=kthread_cur(); if(t){ u32 k=t->svc_hist_n;
       if(k && t->svc_hist[(k-1)%24].imm==imm && t->svc_hist[(k-1)%24].lr==c->x[30]) t->svc_hist[(k-1)%24].n++;
       else { typeof(&t->svc_hist[0]) h=&t->svc_hist[k%24]; h->imm=imm; h->lr=c->x[30]; h->a[0]=a0; h->a[1]=a1; h->a[2]=a2; h->a[3]=a3; h->n=1; t->svc_hist_n=k+1;

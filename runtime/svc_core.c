@@ -785,7 +785,7 @@ static int aout_advance(AudOut* a, u64 now){
       if(a->cursor==a->frames[0]){ aout_pop(a); moved=1; }
     }
     if(!used) break;
-    swr_audio_submit_at(pcm,SWR_AUDIO_FRAMES,a->deadline);
+    swr_audio_submit_src(a,pcm,SWR_AUDIO_FRAMES,a->deadline);
     a->deadline+=5000000ull;
     if(!a->nq) a->deadline=0;
   }
@@ -934,6 +934,11 @@ static int hwopus_dec(SvcObj* o, IpcCtx* c){
     smp= h->ms? opus_multistream_decode((OpusMSDecoder*)h->dec,in+8,(opus_int32)size,(opus_int16*)GP(oa),cap,0)
               : opus_decode((OpusDecoder*)h->dec,in+8,(opus_int32)size,(opus_int16*)GP(oa),cap,0);
     if(smp<0){ static int said; if(said<4){ said++; LOG("audio: opus packet of %u bytes failed to decode (%d)\n",size,smp); } return OPUS_ERR; }
+    { /* one line every 5 s: are packets being decoded at all, and is there sound in them */
+      static u64 last, n; static int pk; n++; u32 cnt=(u32)smp*h->ch; if((u64)cnt*2>os) cnt=(u32)(os/2);
+      const opus_int16* pp=(const opus_int16*)GP(oa); for(u32 i=0;i<cnt;i++){ int a=pp[i]<0? -pp[i] : pp[i]; if(a>pk) pk=a; }
+      u64 now=plat_ns(); if(!last) last=now;
+      if(now-last>=5000000000ull){ LOG("audio: opus: %llu packets in %.1f s, loudest sample %d of 32767 (%u Hz, %u ch)\n",(unsigned long long)n,(double)(now-last)/1e9,pk,h->rate,h->ch); last=now; n=0; pk=0; } }
   } else
 #endif
   { smp=opus_samples(in+8,size,h->rate); u64 bytes=(u64)smp*h->ch*2; if(bytes>os) bytes=os; if(oa) memset(GP(oa),0,(size_t)bytes); }

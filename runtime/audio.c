@@ -42,7 +42,7 @@ int swr_audio_read_pcm16(u64 address,unsigned frames,unsigned channels,float vol
 /* the output backend keeps every queued buffer until the device lets go of it */
 static float host_gain=1.f;
 static PMutex host_lock,queue_lock; static int host_ready,host_tried;
-static SwrAudioQueue output_queue;
+static SwrAudioMixer output_mix;   /* one queue per source (audren, each audout), summed on playback */
 static int host_stop,worker_running;
 int g_opt_audio_slowdown=1;
 static int audio_stopping(void){ return __atomic_load_n(&host_stop,__ATOMIC_ACQUIRE) || g_quit; }
@@ -109,7 +109,7 @@ static void audio_output_worker(void* unused){
     u64 now=plat_ns();
     if(now<next){ u64 left=next-now; plat_sleep_ns((i64)(left>1000000?1000000:left)); continue; }
     float pcm[SWR_AUDIO_FRAMES*2];
-    pm_lock(&queue_lock); swr_aq_render(&output_queue,pcm,SWR_AUDIO_FRAMES,g_opt_audio_slowdown); pm_unlock(&queue_lock);
+    pm_lock(&queue_lock); swr_mix_render(&output_mix,pcm,SWR_AUDIO_FRAMES,g_opt_audio_slowdown); pm_unlock(&queue_lock);
     host_write(pcm,SWR_AUDIO_FRAMES);
     next+=5000000ull;
     /* scheduling a late device packet never moves the source cursor */
@@ -121,21 +121,21 @@ static void audio_shutdown(void){
   __atomic_store_n(&host_stop,1,__ATOMIC_RELEASE);
   while(__atomic_load_n(&worker_running,__ATOMIC_ACQUIRE)) plat_sleep_ns(1000000);
   pm_lock(&host_lock); device_close(); pm_unlock(&host_lock);
-  pm_lock(&queue_lock); swr_aq_free(&output_queue); pm_unlock(&queue_lock);
+  pm_lock(&queue_lock); swr_mix_free(&output_mix); pm_unlock(&queue_lock);
 }
 void swr_audio_init(void){
   pm_init(&host_lock); pm_init(&queue_lock);
   host_tried=1; host_ready=host_open();
-  if(host_ready && swr_aq_init(&output_queue,48000)){
+  if(host_ready){ swr_mix_init(&output_mix,9600);   /* 200 ms per source: a burst after a stall can't leave a second of standing delay */
     __atomic_store_n(&worker_running,1,__ATOMIC_RELEASE);
     if(plat_thread(audio_output_worker,NULL,256*1024)){
       __atomic_store_n(&worker_running,0,__ATOMIC_RELEASE);
       WARN("audio: output worker could not start, using synchronous playback\n");
-    } else LOG("audio: lossless output queue, adaptive smooth slowdown enabled (F1)\n");
+    } else LOG("audio: lossless output queues (one per source, mixed), adaptive smooth slowdown enabled (F1)\n");
   }
   atexit(audio_shutdown);
 }
-void swr_audio_submit_at(const float* samples,unsigned frames,u64 sample_end){
+void swr_audio_submit_src(const void* src,const float* samples,unsigned frames,u64 sample_end){
   if(!frames || frames>SWR_AUDIO_FRAMES || audio_stopping()) return;
 #if defined(SWR_RECORD_AUDIO)
   /* the recording keeps the original samples on the game/video timeline. only what you hear live gets stretched,
@@ -148,10 +148,11 @@ void swr_audio_submit_at(const float* samples,unsigned frames,u64 sample_end){
   while(done<frames && !audio_stopping()){
     pm_lock(&queue_lock);
     if(audio_stopping()){ pm_unlock(&queue_lock); break; }
-    unsigned accepted=swr_aq_push(&output_queue,samples+done*2,frames-done); pm_unlock(&queue_lock);
+    unsigned accepted=swr_mix_push(&output_mix,src,samples+done*2,frames-done); pm_unlock(&queue_lock);
     done+=accepted; if(done<frames) plat_sleep_ns(1000000);
   }
 }
+void swr_audio_submit_at(const float* samples,unsigned frames,u64 sample_end){ swr_audio_submit_src(NULL,samples,frames,sample_end); }
 #define NV 4096
 #define NM 64
 #define NC 24

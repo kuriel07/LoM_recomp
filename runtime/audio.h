@@ -6,6 +6,8 @@
 extern int g_opt_audio_slowdown;
 void swr_audio_init(void);
 void swr_audio_submit_at(const float* stereo, unsigned frames, u64 sample_end);
+/* src: any stable pointer that identifies one independent source (audren object, one audout). sources are mixed */
+void swr_audio_submit_src(const void* src, const float* stereo, unsigned frames, u64 sample_end);
 int swr_audio_read_pcm16(u64 address,unsigned frames,unsigned channels,float volume,float* stereo);
 void swr_audio_begin_update(SvcObj* o,unsigned blocks);
 void swr_audio_configure_effects(SvcObj* o,const u8* effects,u32 count,u32 stride);

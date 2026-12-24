@@ -117,6 +117,12 @@ static u32 build_headers(const u8* ps, u8* out, u32 cap){
   return o; }
 
 /* ------------------------------------------------------------ decoder and the last picture */
+#if defined(__SSE2__)
+#include <emmintrin.h>
+#endif
+/* SWR_VIDPROF=1: every 120 NVDEC jobs log the average time per picture in the decoder, keep_frame and VIC */
+static int g_vprof=-1; static u64 g_vp_dec,g_vp_dec_max,g_vp_keep,g_vp_vic,g_vp_n,g_vp_vn;
+static int vprof(void){ if(g_vprof<0) g_vprof=getenv("SWR_VIDPROF")? 1 : 0; return g_vprof; }
 #ifndef SWR_NO_H264
 static ISVCDecoder* g_dec;
 #endif
@@ -162,6 +168,8 @@ static int dec_open(void){
   if(g_dec) return 1; if(g_dec_fail) return 0;
   if(WelsCreateDecoder(&g_dec) || !g_dec){ g_dec_fail=1; LOG("video: OpenH264 decoder could not be created\n"); return 0; }
   SDecodingParam p; memset(&p,0,sizeof p); p.sVideoProperty.eVideoBsType=VIDEO_BITSTREAM_AVC; p.eEcActiveIdc=ERROR_CON_SLICE_COPY;
+  { const char* th=getenv("SWR_H264_THREADS"); int n= th? atoi(th) : 0;   /* experimental, off by default */
+    if(n>0){ long r=(*g_dec)->SetOption(g_dec,DECODER_OPTION_NUM_OF_THREADS,&n); LOG("video: SWR_H264_THREADS=%d -> %s\n",n,r? "refused" : "set"); } }
   if((*g_dec)->Initialize(g_dec,&p)){ g_dec_fail=1; LOG("video: OpenH264 decoder initialize failed\n"); return 0; }
   LOG("video: H.264 decoder ready (OpenH264, NVDEC jobs are decoded on the CPU)\n"); return 1;
 #endif
@@ -174,7 +182,12 @@ static void keep_frame(unsigned char** pl, SBufferInfo* bi){
   u32 need=w*h; if(g_fcap<need){ free(g_fy); free(g_fuv); g_fy=malloc(need); g_fuv=malloc(need/2+w+16); g_fuv_cap=need/2+w+16; g_fcap=need; }
   if(!g_fy || !g_fuv) return;
   for(u32 y=0;y<h;y++) memcpy(g_fy+(u64)y*w,pl[0]+(u64)y*sy,w);
-  for(u32 y=0;y<h/2;y++){ u8* d=g_fuv+(u64)y*w; const u8* u=pl[1]+(u64)y*sc; const u8* v=pl[2]+(u64)y*sc; for(u32 x=0;x<w/2;x++){ d[2*x]=u[x]; d[2*x+1]=v[x]; } }
+  for(u32 y=0;y<h/2;y++){ u8* d=g_fuv+(u64)y*w; const u8* u=pl[1]+(u64)y*sc; const u8* v=pl[2]+(u64)y*sc; u32 x=0;
+#if defined(__SSE2__)
+    for(;x+16<=w/2;x+=16){ __m128i a=_mm_loadu_si128((const __m128i*)(u+x)), b=_mm_loadu_si128((const __m128i*)(v+x));
+      _mm_storeu_si128((__m128i*)(d+2*x),_mm_unpacklo_epi8(a,b)); _mm_storeu_si128((__m128i*)(d+2*x+16),_mm_unpackhi_epi8(a,b)); }
+#endif
+    for(;x<w/2;x++){ d[2*x]=u[x]; d[2*x+1]=v[x]; } }
   g_fw=w; g_fh=h; g_vframes++; }
 #endif
 
@@ -220,12 +233,18 @@ static void nvdec_execute(u32* r){
       for(p=0;p<slen;){ u32 L=((u32)bs[p]<<24)|((u32)bs[p+1]<<16)|((u32)bs[p+2]<<8)|bs[p+3]; buf[o++]=0; buf[o++]=0; buf[o++]=0; buf[o++]=1; memcpy(buf+o,bs+p+4,L); o+=L; p+=4+L; } }
     else { buf[o++]=0; buf[o++]=0; buf[o++]=1; memcpy(buf+o,bs,slen); o+=slen; } }
   unsigned char* pl[3]={0,0,0}; SBufferInfo bi; memset(&bi,0,sizeof bi);
+  u64 vp0= vprof()? plat_ns() : 0;
   DECODING_STATE st=(*g_dec)->DecodeFrameNoDelay(g_dec,buf,(int)o,pl,&bi);
+  u64 vp1= vp0? plat_ns() : 0;
   if(bi.iBufferStatus==1 && pl[0]) keep_frame(pl,&bi);
+  if(vp0){ u64 vp2=plat_ns(); g_vp_dec+=vp1-vp0; if(vp1-vp0>g_vp_dec_max) g_vp_dec_max=vp1-vp0; g_vp_keep+=vp2-vp1; g_vp_n++; }
   /* nvdec_status_s at method 0x424. players check it, a status of all zeros means the frame failed */
   { u64 st_iova=(u64)r[0x424/4]<<8; u8* sp= st_iova? iova_ptr(st_iova,16) : NULL;
     if(sp){ u32 mbs=rd32(ps,0x64)*rd32(ps,0x68); u32 v[4]={ st? 0 : mbs, st? mbs : 0, 100000, st? 1 : 0 }; memcpy(sp,v,16); } }
-  { static u32 njobs; njobs++; if(njobs%120==0) LOG("video: %u NVDEC jobs so far, %u pictures decoded\n",njobs,g_vframes); }
+  { static u32 njobs; njobs++; if(njobs%120==0){ LOG("video: %u NVDEC jobs so far, %u pictures decoded\n",njobs,g_vframes);
+    if(vprof() && g_vp_n){ LOG("video: per picture avg: decode %.2f ms (max %.1f), keep_frame %.2f ms, VIC %.2f ms (%llu VIC jobs)\n",
+      (double)g_vp_dec/1e6/(double)g_vp_n,(double)g_vp_dec_max/1e6,(double)g_vp_keep/1e6/(double)g_vp_n,g_vp_vn? (double)g_vp_vic/1e6/(double)g_vp_vn : 0.0,(unsigned long long)g_vp_vn);
+      g_vp_dec=g_vp_dec_max=g_vp_keep=g_vp_vic=g_vp_n=g_vp_vn=0; } } }
   { static int said; if(said<3 || (st && said<8)){ said++; LOG("video: NVDEC H.264 job: %ux%u MBs, %u bytes, decoder state %x, picture %s (%ux%u)\n",rd32(ps,0x64),rd32(ps,0x68),slen,(unsigned)st,bi.iBufferStatus==1? "out" : "pending",g_fw,g_fh); } }
 #endif
 }
@@ -292,7 +311,7 @@ typedef struct { int is_vic; u32 syncpt; u32 regs[0x1000/4]; u32 method; } H1Ch;
 
 static void dev_method(H1Ch* ch, u32 m, u32 v){
   u32 off=m<<2; if(off<0x1000) ch->regs[off/4]=v;
-  if(off==0x300){ if(ch->is_vic) vic_execute(ch->regs); else nvdec_execute(ch->regs); } }
+  if(off==0x300){ if(ch->is_vic){ u64 t0= vprof()? plat_ns() : 0; vic_execute(ch->regs); if(t0){ g_vp_vic+=plat_ns()-t0; g_vp_vn++; } } else nvdec_execute(ch->regs); } }
 
 static void reg_write(H1Ch* ch, u32 cls, u32 off, u32 v){
   if(cls==0x1) return;                       /* host1x class itself, incrs are already counted from the submit */

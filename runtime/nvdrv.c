@@ -28,12 +28,24 @@ u64 gmmu_translate(u64 gva){
   u64 p=gva>>GPAGE_BITS; u32 i=(u32)(p>>12)&(GL1-1), j=(u32)p&0xFFF;
   u64* t=gmmu[i]; if(!t) return 0; u64 e=t[j]; if(!(e&1)) return 0; return (e&~1ull)+(gva&0xFFF); }
 
+/* history of every GPU address mapping change (who mapped or unmapped what), dumped when a draw finds its constant buffer unmapped */
+typedef struct { u64 gva, size, cpu; const char* src; u32 h, seq; u8 map; } GmEv;
+static GmEv gm_ring[65536]; static u32 gm_n; static const char* gm_src="?"; static u32 gm_h;
+static void gm_rec(int map,u64 gva,u64 cpu,u64 size){ GmEv* e=&gm_ring[gm_n&65535]; e->gva=gva; e->size=size; e->cpu=cpu; e->src=gm_src; e->h=gm_h; e->seq=gm_n; e->map=(u8)map; gm_n++; }
+void nv_gmmu_history(u64 gva){
+  LOG("nvdrv: GPU address %llx, mapping changes touching the 1 MB around it (newest last; %u changes in total):\n",(unsigned long long)gva,gm_n);
+  u32 first= gm_n>65536? gm_n-65536 : 0; int shown=0;
+  for(u32 q=first;q<gm_n && shown<60;q++){ GmEv* e=&gm_ring[q&65535]; u64 lo=gva&~0xFFFFFull, hi=lo+0x100000;
+    if(e->gva<hi && e->gva+e->size>lo){ shown++;
+      LOG("  #%u %s by %s (handle %u): gpu %llx + %llx%s\n",e->seq,e->map? "MAP  " : "UNMAP",e->src,e->h,(unsigned long long)e->gva,(unsigned long long)e->size,
+          e->map? "" : (e->gva<=gva && gva<e->gva+e->size? "   <- covers the address" : "")); } }
+  if(!shown) LOG("  (none: this address was never mapped in the recorded history)\n"); }
 extern int g_edenvk_on; extern void edenvk_map(u64,u64,u64), edenvk_unmap(u64,u64);   /* renderer=vulkan: Eden's GMMU too */
-static void gmmu_map(u64 gva, u64 cpu, u64 size){ if(g_edenvk_on) edenvk_map(gva,cpu,size);
+static void gmmu_map(u64 gva, u64 cpu, u64 size){ gm_rec(1,gva,cpu,size); if(g_edenvk_on) edenvk_map(gva,cpu,size);
   for(u64 o=0;o<size;o+=0x1000){ u64 p=(gva+o)>>GPAGE_BITS; u32 i=(u32)(p>>12)&(GL1-1), j=(u32)p&0xFFF;
     if(!gmmu[i]) gmmu[i]=calloc(4096,8); gmmu[i][j]=(cpu+o)|1; } }
 
-static void gmmu_unmap(u64 gva, u64 size){ if(g_edenvk_on) edenvk_unmap(gva,size);
+static void gmmu_unmap(u64 gva, u64 size){ gm_rec(0,gva,0,size); if(g_edenvk_on) edenvk_unmap(gva,size);
   for(u64 o=0;o<size;o+=0x1000){ u64 p=(gva+o)>>GPAGE_BITS; u32 i=(u32)(p>>12)&(GL1-1), j=(u32)p&0xFFF; if(gmmu[i]) gmmu[i][j]=0; } }
 
 /* renderer=vulkan started after some mappings: give Eden all of them, contiguous runs at once */
@@ -48,6 +60,11 @@ void gmmu_replay(void (*cb)(u64 gva, u64 cpu, u64 size)){
 typedef struct { u64 gva, size; u32 h; u64 off; } GMap;
 
 static GMap gmaps[65536]; static int ngmaps;
+/* one entry per mapped gpu address. entries of freed or remapped ranges stayed behind, so UNMAP_BUFFER could find an old one first and unmap
+   its (bigger) size: pages of other buffers mapped next to the new one went with it */
+static void gmaps_drop(u64 gva, u64 size, int exact){
+  for(int i=0;i<ngmaps;){ int hit= exact? gmaps[i].gva==gva : (gmaps[i].gva>=gva && gmaps[i].gva<gva+size);
+    if(hit) gmaps[i]=gmaps[--ngmaps]; else i++; } }
 
 /* a mapping stops at the end of its nvmap handle. games map small buffers with a bigger size (12 KB as a 64 KB big
    page) and unmap the guest page right after the buffer as a guard. on the console the rest of the page is other
@@ -75,7 +92,16 @@ int syncpt_wait(u32 id, u32 thresh, i64 timeout){
     pc_wait(&g_sync_cv,&g_sync_lk,rem); }
   pm_unlock(&g_sync_lk); return 1; }
 
-u32 syncpt_alloc(void){ static u32 next=20; u32 id=next++; if(next>=192) next=20; return id; }   /* 20..191, the hw has 192. the video channels take theirs from here too */
+/* 20..191, the hw has 192. the video channels take theirs from here too. ids of closed GPU channels go back in a queue and come
+   out oldest first once the 172 are used up: wrapping blindly gave a new queue the id of one that was still open (the main one) */
+static PMutex g_spq_lk; static u32 sp_q[192]; static int sp_qn, sp_qh; static u32 sp_next=20;
+void syncpt_free(u32 id){ if(id<20 || id>=192) return; pm_lock(&g_spq_lk); int dup=0; for(int i=0;i<sp_qn;i++) if(sp_q[(sp_qh+i)%192]==id) dup=1; if(!dup && sp_qn<192){ sp_q[(sp_qh+sp_qn)%192]=id; sp_qn++; } pm_unlock(&g_spq_lk); }
+u32 syncpt_alloc(void){
+  pm_lock(&g_spq_lk); u32 id;
+  if(sp_next<192) id=sp_next++;
+  else if(sp_qn){ id=sp_q[sp_qh]; sp_qh=(sp_qh+1)%192; sp_qn--; }
+  else { static int said; if(!said){ said=1; LOG("nvdrv: all 172 syncpoints are in use by open channels, reusing\n"); } sp_next=20; id=sp_next++; }
+  pm_unlock(&g_spq_lk); return id; }
 
 /* nvhost-ctrl events = async syncpoint waits */
 typedef struct { KEvent* ev; u32 id, thresh; volatile int armed; } NvEvent;
@@ -133,18 +159,19 @@ static u32 ioctl_as(u32 cmd, u8* d, u32 n, u8* extra, u32 nextra){
     case 0x02: { u32 pages, psz, flags; u64 off; memcpy(&pages,d,4); memcpy(&psz,d+4,4); memcpy(&flags,d+8,4); memcpy(&off,d+16,8);
       u64 size=(u64)pages*psz; u64 a= (flags&1)? off : va_alloc(size,off>psz? off : psz); memcpy(d+16,&a,8);
       LOGV("as alloc_space %llx size %llx\n",(unsigned long long)a,(unsigned long long)size); return 0; }
-    case 0x03: { u64 off; u32 pages, psz; memcpy(&off,d,8); memcpy(&pages,d+8,4); memcpy(&psz,d+12,4); gmmu_unmap(off,(u64)pages*psz); return 0; }
-    case 0x05: { u64 off; memcpy(&off,d,8); for(int i=0;i<ngmaps;i++) if(gmaps[i].gva==off){ gmmu_unmap(off,gmaps[i].size); gmaps[i]=gmaps[--ngmaps]; break; } return 0; }
+    case 0x03: { gm_src="FREE_SPACE"; gm_h=0; u64 off; u32 pages, psz; memcpy(&off,d,8); memcpy(&pages,d+8,4); memcpy(&psz,d+12,4); gmmu_unmap(off,(u64)pages*psz); gmaps_drop(off,(u64)pages*psz,0); return 0; }
+    case 0x05: { gm_src="UNMAP_BUFFER"; gm_h=0; u64 off; memcpy(&off,d,8); for(int i=0;i<ngmaps;i++) if(gmaps[i].gva==off){ gmmu_unmap(off,gmaps[i].size); gmaps[i]=gmaps[--ngmaps]; break; } return 0; }
     case 0x06: { u32 flags, kind, h, psz; i64 boff; u64 msize, off; memcpy(&flags,d,4); memcpy(&kind,d+4,4); memcpy(&h,d+8,4); memcpy(&psz,d+12,4);
       memcpy(&boff,d+16,8); memcpy(&msize,d+24,8); memcpy(&off,d+32,8);
       if((flags&0x100) && h==0) return 0;   /* just updates kind on an existing map */
+      gm_src= (flags&0x100)? "MAP_BUFFER_EX (modify)" : "MAP_BUFFER_EX"; gm_h=h;
       if(h>=NVH_N || !nvh[h].alive){ WARN("as map: invalid nvmap handle %u flags=%x kind=%x psz=%x boff=%llx msize=%llx off=%llx n=%u\n",h,flags,kind,psz,(unsigned long long)boff,(unsigned long long)msize,(unsigned long long)off,n); return 1; }
       if(flags&0x100){ /* modify: remap inside an existing mapping */
         gmmu_map_handle(off,h,(u64)boff,msize?msize:nvh[h].size); return 0; }
       u64 size= msize? msize : nvh[h].size;
       u64 gva= (flags&1)? off : va_alloc(size,psz?psz:0x10000);
       gmmu_map_handle(gva,h,(u64)boff,size);
-      if(ngmaps<65536){ gmaps[ngmaps].gva=gva; gmaps[ngmaps].size=size; gmaps[ngmaps].h=h; gmaps[ngmaps].off=(u64)boff; ngmaps++; }
+      gmaps_drop(gva,0,1); if(ngmaps<65536){ gmaps[ngmaps].gva=gva; gmaps[ngmaps].size=size; gmaps[ngmaps].h=h; gmaps[ngmaps].off=(u64)boff; ngmaps++; }
       memcpy(d+32,&gva,8);
       LOGV("as map h=%u cpu=%llx gva=%llx size=%llx\n",h,(unsigned long long)(nvh[h].addr+boff),(unsigned long long)gva,(unsigned long long)size);
       return 0; }
@@ -167,8 +194,8 @@ static u32 ioctl_as(u32 cmd, u8* d, u32 n, u8* extra, u32 nextra){
     case 0x14: { /* REMAP entries: {u16 flags, u16 kind, u32 handle, u32 mem_off, u32 gpu_off, u32 pages}, offsets in big pages */
       u32 cnt=n/20; for(u32 i=0;i<cnt;i++){ u8* e=d+i*20; u32 h, moff, goff, pages; memcpy(&h,e+4,4); memcpy(&moff,e+8,4); memcpy(&goff,e+12,4); memcpy(&pages,e+16,4);
         /* big page size comes from ALLOC_AS_EX */
-        u64 gva=(u64)goff<<g_big_page_bits, size=(u64)pages<<g_big_page_bits;
-        if(!h) gmmu_unmap(gva,size); else if(h<NVH_N) gmmu_map_handle(gva,h,(u64)moff<<g_big_page_bits,size);
+        u64 gva=(u64)goff<<g_big_page_bits, size=(u64)pages<<g_big_page_bits; gm_src="REMAP"; gm_h=h;
+        if(!h){ gmmu_unmap(gva,size); gmaps_drop(gva,size,0); } else if(h<NVH_N) gmmu_map_handle(gva,h,(u64)moff<<g_big_page_bits,size);
         { static int said; if(said<sw2_cap(4)){ said++; LOG("nvdrv: remap handle %u: %llx bytes at gpu %llx (big page %u KB)\n",h,(unsigned long long)size,(unsigned long long)gva,(1u<<g_big_page_bits)>>10); } } }
       return 0; }
   }
@@ -311,7 +338,10 @@ static int nvdrv_disp(SvcObj* o, IpcCtx* c){
       if(oa) memcpy(GP(oa),tmp,osz>need? need : osz);
       if(tmp!=stk) free(tmp);
       out32(c,r); return 0; }
-    case 2: { u32 fd=in32(c,0); if(fd<256) nvf[fd].dev=0; out32(c,0); return 0; }
+    case 2: { u32 fd=in32(c,0);
+      if(fd<256){ if(nvf[fd].dev==DEV_GPU && nvf[fd].syncpt){ extern int gpu_chan_release(u32); if(gpu_chan_release(nvf[fd].syncpt)) syncpt_free(nvf[fd].syncpt); }
+        nvf[fd].dev=0; }
+      out32(c,0); return 0; }
     case 3: out32(c,0); return 0;
     case 4: { u32 fd=in32(c,0), id=in32(c,4); (void)fd;
       u32 slot=id&63; if(((id>>28)&0xF)==1 || id<64){ if(!nvev[slot].ev){ nvev[slot].ev=kevent_new("nv event",0); kobj_ref(&nvev[slot].ev->o); } out_copy_h(c,h_new(&nvev[slot].ev->o)); }
@@ -335,11 +365,11 @@ void nv_native_free(u32 h){ if(h && h<NVH_N) nvh[h].alive=0; }
 int nv_native_alive(u32 h){ return h && h<NVH_N && nvh[h].alive; }
 int nv_native_map(u64 gva, u32 h, u64 off, u64 size){
   if(!nv_native_alive(h) || !nvh[h].addr) return -1;
-  gmmu_map(gva,nvh[h].addr+off,size); if(ngmaps<65536){ gmaps[ngmaps].gva=gva; gmaps[ngmaps].size=size; gmaps[ngmaps].h=h; gmaps[ngmaps].off=off; ngmaps++; } return 0; }
+  gmmu_map(gva,nvh[h].addr+off,size); gmaps_drop(gva,0,1); if(ngmaps<65536){ gmaps[ngmaps].gva=gva; gmaps[ngmaps].size=size; gmaps[ngmaps].h=h; gmaps[ngmaps].off=off; ngmaps++; } return 0; }
 /* Switch 2 sparse regions: GPU addresses backed by memory the runtime allocates, no nvmap handle */
-void nv_gpu_map_raw(u64 gva, u64 cpu, u64 size){ gmmu_map(gva,cpu,size); }
-void nv_gpu_unmap_raw(u64 gva, u64 size){ gmmu_unmap(gva,size); }
-void nv_native_unmap(u64 gva, u64 size){ gmmu_unmap(gva,size); for(int i=0;i<ngmaps;i++) if(gmaps[i].gva==gva){ gmaps[i]=gmaps[--ngmaps]; break; } }
+void nv_gpu_map_raw(u64 gva, u64 cpu, u64 size){ gm_src="raw map"; gm_h=0; gmmu_map(gva,cpu,size); }
+void nv_gpu_unmap_raw(u64 gva, u64 size){ gm_src="raw unmap"; gm_h=0; gmmu_unmap(gva,size); }
+void nv_native_unmap(u64 gva, u64 size){ gm_src="native unmap"; gm_h=0; gmmu_unmap(gva,size); for(int i=0;i<ngmaps;i++) if(gmaps[i].gva==gva){ gmaps[i]=gmaps[--ngmaps]; break; } }
 int nv_open_dev(const char* name){   /* an fd the way IOCTL Open makes it */
   int dev= !strcmp(name,"/dev/nvhost-as-gpu")? DEV_AS : !strcmp(name,"/dev/nvmap")? DEV_NVMAP : DEV_OTHER;
   int fd=-1; pm_lock(&g_nvlock); for(int i=1;i<256;i++) if(!nvf[i].dev){ fd=i; memset(&nvf[i],0,sizeof nvf[i]); nvf[i].dev=dev; break; } pm_unlock(&g_nvlock);
@@ -347,7 +377,7 @@ int nv_open_dev(const char* name){   /* an fd the way IOCTL Open makes it */
 int nv_fd_is_as(u32 fd){ return fd<256 && nvf[fd].dev==DEV_AS; }
 
 void nv_init(void){
-  pm_init(&g_nvlock); pm_init(&g_sync_lk); pc_init(&g_sync_cv);
+  pm_init(&g_nvlock); pm_init(&g_sync_lk); pm_init(&g_spq_lk); pc_init(&g_sync_cv);
   gmmu=calloc(GL1,sizeof(u64*));
   svc_register("nvdrv",new_nvdrv); svc_register("nvdrv:a",new_nvdrv); svc_register("nvdrv:s",new_nvdrv); svc_register("nvdrv:t",new_nvdrv);
 }

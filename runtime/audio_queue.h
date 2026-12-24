@@ -65,4 +65,33 @@ static void swr_aq_render(SwrAudioQueue* q,float* out,unsigned frames,int smooth
     if(q->phase>=1){ q->phase-=1; swr_aq_pop(q); }
   }
 }
+/* several independent sources (audren, every audout) each get their own queue and are summed at playback. one shared
+   queue would play their blocks one after the other: two real time producers then get half speed each and the
+   game's audio clock (GetAudioOutPlayedSampleCount, what movies sync to) runs slow */
+#define SWR_MIX_SOURCES 8
+#define SWR_MIX_MAXFRAMES 512
+typedef struct { const void* key; SwrAudioQueue q; } SwrMixSource;
+typedef struct { SwrMixSource s[SWR_MIX_SOURCES]; int n; unsigned capacity; } SwrAudioMixer;
+static void swr_mix_init(SwrAudioMixer* m,unsigned capacity){ memset(m,0,sizeof *m); m->capacity=capacity; }
+static void swr_mix_free(SwrAudioMixer* m){ for(int i=0;i<m->n;i++) swr_aq_free(&m->s[i].q); m->n=0; }
+static SwrAudioQueue* swr_mix_source(SwrAudioMixer* m,const void* key){
+  for(int i=0;i<m->n;i++) if(m->s[i].key==key) return &m->s[i].q;
+  if(m->n>=SWR_MIX_SOURCES) return NULL;
+  SwrMixSource* s=&m->s[m->n]; if(!swr_aq_init(&s->q,m->capacity)) return NULL;
+  s->key=key; m->n++; return &s->q;
+}
+/* frames that don't fit yet stay with the producer. with no free source slot the audio is dropped (reported as taken) */
+static unsigned swr_mix_push(SwrAudioMixer* m,const void* key,const float* pcm,unsigned frames){
+  SwrAudioQueue* q=swr_mix_source(m,key); if(!q) return frames;
+  return swr_aq_push(q,pcm,frames);
+}
+static void swr_mix_render(SwrAudioMixer* m,float* out,unsigned frames,int smooth){
+  float tmp[SWR_MIX_MAXFRAMES*2]; if(frames>SWR_MIX_MAXFRAMES) frames=SWR_MIX_MAXFRAMES;
+  memset(out,0,(size_t)frames*2*sizeof(float));
+  for(int i=0;i<m->n;i++){
+    swr_aq_render(&m->s[i].q,tmp,frames,smooth);
+    for(unsigned j=0;j<frames*2;j++) out[j]+=tmp[j];
+  }
+  for(unsigned j=0;j<frames*2;j++){ if(out[j]>1.f) out[j]=1.f; else if(out[j]<-1.f) out[j]=-1.f; }
+}
 #endif

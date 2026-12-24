@@ -34,7 +34,7 @@ typedef struct GpuChannel {
   /* waits between queues (gpu.c gpu_chan_submit): its submits not run yet, and the wait it is parked on */
   void* psq; void* psq_tail; int blk, stop, blk_wide; u32 blk_op; u64 blk_addr, blk_want, blk_t0;   /* the release words of the channel's fence QMD, see qmd3_releases */
 } GpuChannel;
-typedef struct { GpuChannel* chan[64]; int nchan; } GpuState;
+typedef struct { GpuChannel* chan[256]; int nchan; } GpuState;
 extern GpuState g_gpu;
 int gmem_read(u64 gva, void* dst, u64 size);
 int gmem_write(u64 gva, const void* src, u64 size);

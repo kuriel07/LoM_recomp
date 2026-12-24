@@ -15,30 +15,69 @@ static PMutex g_gpulock;
 
 /* ============================================================ GPU memory */
 extern volatile int g_cs_any; void cs_mem_need(u64 a, u64 n);
-
 int gmem_read(u64 gva, void* dst, u64 size){
-  u8* d=dst; if(size && !guest_span_readable(gva,size,1)) return -1; if(g_cs_any) cs_mem_need(gva,size);
-  while(size){ u64 cpu=gmmu_translate(gva); u64 n=0x1000-(gva&0xFFF); if(n>size) n=size;
-    if(!cpu){ memset(d,0,n); } else memcpy(d,GP(cpu),n);
-    d+=n; gva+=n; size-=n; }
-  return 0; }
+  u8* d=dst;
+  if(g_cs_any) cs_mem_need(gva,size);
 
-void (*g_ww_touch)(u64 cpu);   /* GPU wrote guest memory, record it for write tracking */
+  while(size){
+    u64 cpu=gmmu_translate(gva);
+    u64 n=0x1000-(gva&0xFFF);
+    if(n>size) n=size;
+
+    if(!cpu){
+      memset(d,0,n);
+    } else {
+      if(!guest_span_readable(cpu,n,1)) return -1;
+      memcpy(d,GP(cpu),n);
+    }
+
+    d+=n;
+    gva+=n;
+    size-=n;
+  }
+  return 0;
+}
+
+void (*g_ww_touch)(u64 cpu);
+
 int gmem_write(u64 gva, const void* src, u64 size){
-  const u8* s=src; u64 g0=gva, s0=size;
-  if(size && !guest_span_writable(gva,size,1)) return -1;
-  while(size){ u64 cpu=gmmu_translate(gva); u64 n=0x1000-(gva&0xFFF); if(n>size) n=size;
-    if(cpu){ memcpy(GP(cpu),s,n); if(g_ww_touch) g_ww_touch(cpu); } s+=n; gva+=n; size-=n; }
+  const u8* s=src;
+  u64 g0=gva, s0=size;
+
+  while(size){
+    u64 cpu=gmmu_translate(gva);
+    u64 n=0x1000-(gva&0xFFF);
+    if(n>size) n=size;
+
+    if(cpu){
+      if(!guest_span_writable(cpu,n,1)) return -1;
+      memcpy(GP(cpu),s,n);
+      if(g_ww_touch) g_ww_touch(cpu);
+    }
+
+    s+=n;
+    gva+=n;
+    size-=n;
+  }
+
   gpu_mem_written(g0,s0);
-  return 0; }
+  return 0;
+}
 
 u8* gmem_ptr(u64 gva, u64 size){
-  /* host pointer, only if the whole range is contiguous */
-  if(size && !guest_span_readable(gva,size,1)) return NULL;
   if(g_cs_any) cs_mem_need(gva,size);
-  u64 c0=gmmu_translate(gva); if(!c0) return NULL;
-  for(u64 o=(0x1000-(gva&0xFFF));o<size;o+=0x1000){ if(gmmu_translate(gva+o)!=c0+o) return NULL; }
-  return GP(c0); }
+
+  u64 c0=gmmu_translate(gva);
+  if(!c0) return NULL;
+
+  for(u64 o=(0x1000-(gva&0xFFF));o<size;o+=0x1000){
+    if(gmmu_translate(gva+o)!=c0+o) return NULL;
+  }
+
+  if(size && !guest_span_readable(c0,size,1)) return NULL;
+
+  return GP(c0);
+}
 
 u32 gmem_r32(u64 gva){ u32 v=0; gmem_read(gva,&v,4); return v; }
 
@@ -251,10 +290,8 @@ static u32 run_pushbuffer(GpuChannel* ch, const u32* w, u32 n){
   }
 }
 
-static GpuChannel* chan_get(u32 id){
-  for(int i=0;i<g_gpu.nchan;i++) if(g_gpu.chan[i]->id==id) return g_gpu.chan[i];
-  if(g_gpu.nchan>=64){ static int said; if(!said){ said=1; WARN("gpu: more than 64 channels, sharing the last one\n"); } return g_gpu.chan[63]; }
-  GpuChannel* c=calloc(1,sizeof *c); c->id=id; c->sub_class[0]=0xB197; c->sub_class[1]=0xB1C0; c->sub_class[2]=0xA140; c->sub_class[3]=0x902D; c->sub_class[4]=0xB0B5;
+static void chan_init(GpuChannel* c, u32 id){
+  c->id=id; c->sub_class[0]=0xB197; c->sub_class[1]=0xB1C0; c->sub_class[2]=0xA140; c->sub_class[3]=0x902D; c->sub_class[4]=0xB0B5;
   /* hw reset values that NVN/deko3d rely on and never write. sRGB writes are on by default, if not sRGB targets
      get stored linear and look too dark */
   c->r3d[0x4B8]=1;
@@ -262,7 +299,25 @@ static GpuChannel* chan_get(u32 id){
      initialize once; explicit masks from the game still replace these values */
   for(int i=0;i<8;i++) c->r3d[0x680+i]=0x1111;
   c->r3d[0x4E]=1; c->r3d[0x556]=1; /* render-enable reset: true */
+}
+
+static GpuChannel* chan_get(u32 id){
+  for(int i=0;i<g_gpu.nchan;i++) if(g_gpu.chan[i]->id==id) return g_gpu.chan[i];
+  if(g_gpu.nchan>=256){ static int said; if(!said){ said=1; WARN("gpu: more than 256 channels, sharing the last one\n"); } return g_gpu.chan[255]; }
+  GpuChannel* c=calloc(1,sizeof *c); chan_init(c,id);
   g_gpu.chan[g_gpu.nchan++]=c; return c; }
+
+/* the game closed a channel (an NVN queue, they come and go all the time: 170 in a few minutes). a channel is its syncpoint's id here, so the
+   next one to get that id must not find the old one's registers, macro RAM and constant buffer bindings: the old queue's memory is unmapped
+   but a bank 2 binding into it stayed behind in the channel the id was shared with. returns 0 when it still has work queued (keep the id) */
+extern void r3d_chan_forget(u32 id) __attribute__((weak));
+int gpu_chan_release(u32 id){
+  pm_lock(&g_gpulock); int ok=1;
+  for(int i=0;i<g_gpu.nchan;i++) if(g_gpu.chan[i]->id==id){ GpuChannel* c=g_gpu.chan[i];
+    if(c->psq || c->blk) ok=0;
+    else { if(r3d_chan_forget) r3d_chan_forget(id); free(c->i2m_buf); memset(c,0,sizeof *c); chan_init(c,id); }
+    break; }
+  pm_unlock(&g_gpulock); return ok; }
 
 void gpu_submit_now(u64* e, u32 n, u32 channel){
   pm_lock(&g_gpulock);

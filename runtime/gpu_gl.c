@@ -1510,6 +1510,11 @@ static ChanCb* chan_cb(GpuChannel* ch){
   if(fr<0) return &g_chcb[15];   /* more than 16 channels: share the last one */
   g_chcb[fr].used=1; g_chcb[fr].id=ch->id; memset(&g_chcb[fr].s,0,sizeof g_chcb[fr].s); return &g_chcb[fr]; }
 
+/* a closed channel's constant buffer bindings must not outlive it (gpu.c gpu_chan_release) */
+void r3d_chan_forget(u32 id){
+  for(int i=0;i<16;i++) if(g_chcb[i].used && g_chcb[i].id==id){ g_chcb[i].used=0; memset(&g_chcb[i].s,0,sizeof g_chcb[i].s); }
+  if(g_cb_owner==(int)id){ g_cb_owner=-1; memset(&g_cb,0,sizeof g_cb); } }
+
 static int getenv_cached_sharedcb(void){ static int v=-1; if(v<0) v=getenv("SWR_SHARED_CB")!=NULL; return v; }
 
 static void cb_switch(GpuChannel* ch){
@@ -2341,7 +2346,11 @@ static void bind_textures(GpuChannel* ch, int stage, Sh* s, GLuint prog){
   for(int i=0;i<nt;i++){ ShTex* st=&s->si.tex[i];
     u32 handle=sh_tex_handle(stage,tcb,st);
     u32 tic_id=handle&0xFFFFF, tsc_id=(handle>>20)&0xFFF;
-    u32 tic[8], tsc[8]; gmem_read(tic_base+tic_id*32ull,tic,32); gmem_read(tsc_base+tsc_id*32ull,tsc,32);
+    u32 tic[8], tsc[8]; int rc_tic=gmem_read(tic_base+tic_id*32ull,tic,32); gmem_read(tsc_base+tsc_id*32ull,tsc,32);
+    if(rc_tic || !(tic[0]|tic[1]|tic[2]|tic[4])){   /* a draw sampling nothing: say why (the first few, then one in 5000) */
+      static u64 nz; nz++; if(nz<=8 || nz%5000==0){ u64 ta=tic_base+tic_id*32ull;
+        LOG("gpu: stage %d texture %d has no TIC: handle %x (entry %u, pool limit %x) pool at %llx, entry address %s, %s (#%llu)\n",stage,i,handle,tic_id,g_tic_lim,(unsigned long long)tic_base,
+          !tic_base? "none: no pool set" : gmmu_translate(ta)? "mapped" : "NOT MAPPED in the GPU address space",rc_tic? "read failed" : "all zero",(unsigned long long)nz); } }
     Tex* t=tex_from_tic(tic);
     /* TMML answers for the game's size: a virtual texture kept without its top mips adds them back, or MKW picks
        its terrain pages 4 mips too low (SWR_NO_VT_LOD=1 turns it off) */
@@ -2406,6 +2415,7 @@ static void bind_textures(GpuChannel* ch, int stage, Sh* s, GLuint prog){
           LOG("gpu: texture slot %d of shader %016llx (stage %d) has no texture: handle %x from cbuf %u+%#x%s (cbuf at %llx, %s), TIC pool %llx (cpu %llx, limit %x) entry %x: %08x %08x %08x %08x %08x %08x %08x %08x\n",
             i,(unsigned long long)s->hash,stage,handle,bank,st->cbuf_off*4,st->bindless? (st->bl2? " bindless, split" : " bindless") : "",(unsigned long long)cba,cba? (gmmu_translate(cba)? "mapped" : "NOT mapped") : "not bound",
             (unsigned long long)tic_base,(unsigned long long)(tic_base? gmmu_translate(tic_base) : 0),r[0x55F],tic_id,tic[0],tic[1],tic[2],tic[3],tic[4],tic[5],tic[6],tic[7]);
+          { static int hist; extern void nv_gmmu_history(u64); if(cba && !gmmu_translate(cba) && hist<2){ hist++; nv_gmmu_history(cba); } }
           if(nn==1 && tic_base){ /* what the pool holds: the first valid looking entries */
             int nz=0, shown=0; for(u32 e=0;e<4096;e++){ u32 w8[8]; gmem_read(tic_base+e*32ull,w8,32); if(!(w8[1]|w8[2]|w8[4])) continue; nz++;
               if(shown<4){ shown++; LOG("      TIC %x: %08x %08x %08x %08x %08x %08x %08x %08x\n",e,w8[0],w8[1],w8[2],w8[3],w8[4],w8[5],w8[6],w8[7]); } }

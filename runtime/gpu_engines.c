@@ -7,7 +7,7 @@
 #include "gpu.h"
 
 /* ============================================================ MME (macros) */
-typedef struct { u32 regs[8]; u32 carry; u32 method, incr, idx; const u32* params; u32 np, pi; GpuChannel* ch; u32 pc; int delayed; u32 dpc; } Mme;
+typedef struct { u32 regs[8]; u32 carry; u32 method, incr, idx; const u32* params; u32 np, pi; GpuChannel* ch; u32 pc; int delayed; u32 dpc; u32 loop_pc, loop_h, loop_n; } Mme;
 
 static void mme_send(Mme* m, u32 v){ maxwell3d_method(m->ch,m->method,v,1); m->method+=m->incr; m->method&=0xFFF; }
 
@@ -60,6 +60,11 @@ static int mme_step(Mme* m, int delay){
     case 4: { u32 d=m->regs[sa], s=m->regs[sb]; mme_result(m,rop,dst,((s>>bf_src)&mask)<<d); break; }
     case 5: { u32 a=(m->regs[sa]+(u32)imm)&0xFFF; mme_result(m,rop,dst,m->ch->r3d[a]); break; }
     case 7: { u32 v=m->regs[sa]; int nz=(w>>4)&1, annul=(w>>5)&1; int taken= nz? v!=0 : v==0;
+      if(taken && imm<0){   /* backward branch = one more loop round. the same registers, parameter position and method at the same
+                               branch 20000 times in a row can't end here (a macro that polls something the hardware would change) */
+        u32 h=2166136261u; for(int i=1;i<8;i++) h=(h^m->regs[i])*16777619u; h=(h^m->carry)*16777619u; h=(h^m->pi)*16777619u; h=(h^m->method)*16777619u; h=(h^m->incr)*16777619u;
+        if(base==m->loop_pc && h==m->loop_h){ if(++m->loop_n>=20000){ static int said; if(said<4){ said++; WARN("mme: macro %u loops without any change (pc %x, r1 %x), leaving the macro\n",m->idx,base,m->regs[1]); } return 0; } }
+        else { m->loop_pc=base; m->loop_h=h; m->loop_n=0; } }
       if(taken){ if(annul){ m->pc=base+(u32)(imm*4); return 1; } m->delayed=1; m->dpc=base+(u32)(imm*4); mme_step(m,1); return 1; }
       return 1; }   /* bit 7 is not exit on branches (yuzu does the same) */
     default: WARN("mme: op %u\n",op); break;
@@ -319,7 +324,22 @@ static void mme_run(GpuChannel* ch, u32 idx, const u32* params, u32 np){
   if(ch->ampere){ mme_tu104(ch,ch->mme_start[idx&0xFF],params,np,0); return; }
   Mme m; memset(&m,0,sizeof m); m.ch=ch; m.idx=idx; m.params=params; m.np=np; m.pi=1; m.regs[1]=np? params[0] : 0;
   m.pc=ch->mme_start[idx&0xFF]*4;
-  for(int guard=0; guard<5000000; guard++) if(!mme_step(&m,0)) break;
+  static int mp=-1; if(mp<0) mp= getenv("SWR_MMEPROF")? 1 : 0;
+  int guard=0;
+  for(; guard<5000000; guard++) if(!mme_step(&m,0)) break;
+  if(mp){   /* SWR_MMEPROF=1: macros that run long (the interpreter gives up after 5M steps) + a per macro summary every 5 s */
+    static struct { u64 calls, steps, hit; u32 maxsteps; } st[256]; static u64 last; u32 id=idx&0xFF;
+    st[id].calls++; st[id].steps+=(u64)guard+1; if(guard>=5000000) st[id].hit++; if((u32)guard>st[id].maxsteps) st[id].maxsteps=(u32)guard;
+    static int said;
+    if(guard>=20000 && said<10){ said++; u32 stw=ch->mme_start[id];
+      LOG("mme: macro %u ran %d steps%s with %u params (first %x %x %x %x), code starts at word %x:\n",idx,guard,guard>=5000000? " (HIT THE 5M STEP LIMIT)" : "",np,np>0?params[0]:0,np>1?params[1]:0,np>2?params[2]:0,np>3?params[3]:0,stw);
+      for(u32 i=0;i<48;i+=8){ const u32* c=&ch->mme_code[(stw+i)&0x1FFF]; LOG("  %04x: %08x %08x %08x %08x %08x %08x %08x %08x\n",stw+i,c[0],c[1],c[2],c[3],c[4],c[5],c[6],c[7]); }
+      LOG("  registers at the end: r1=%x r2=%x r3=%x r4=%x r5=%x r6=%x r7=%x pc=%x\n",m.regs[1],m.regs[2],m.regs[3],m.regs[4],m.regs[5],m.regs[6],m.regs[7],m.pc); }
+    u64 now=plat_ns(); if(!last) last=now;
+    if(now-last>=5000000000ull){ last=now; int top=0; for(int k=0;k<3;k++){ int b=-1; u64 bs=0; for(int i=0;i<256;i++) if(st[i].steps>bs){ bs=st[i].steps; b=i; }
+        if(b<0) break; LOG("mme: macro %d: %llu calls, %llu steps (%.0f per call, max %u), %llu hit the limit\n",b,(unsigned long long)st[b].calls,(unsigned long long)st[b].steps,(double)st[b].steps/(double)st[b].calls,st[b].maxsteps,(unsigned long long)st[b].hit); st[b].steps=0; top++; }
+      memset(st,0,sizeof st); (void)top; }
+  }
 }
 
 /* ============================================================ Maxwell 3D */
@@ -453,6 +473,9 @@ void maxwell3d_method(GpuChannel* ch, u32 m, u32 v, int last){
     return;
   }
   m&=0xFFF;
+  /* the macro that writes a privileged GPU register (address to method 0x8C4) then waits for SET_MME_SHADOW_SCRATCH(0) (0xD00)
+     to become 1. the hardware does that when the write is done, nothing here does, so the macro spun until the step limit */
+  if(m==0x8C4) ch->r3d[0xD00]=1;
   if(g_edenvk_on){ evk_3d(ch,m,v,last); return; }
   if(g_pd.on){ /* keep accumulating only for BEGIN(next instance), END, ranges, or writes that don't change a reg */
     int keep;

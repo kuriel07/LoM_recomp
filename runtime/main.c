@@ -582,7 +582,7 @@ int audren_update(SvcObj* o, IpcCtx* c){
     int active=swr_audio_mix(o,block && continuation?continuation:voices_in,nvoices,vstride,resources_in,vr,
         eff_in+ef,ih[6],eff_in+ef+ih[6],ih[7],q,pcm);
     o->u[7]=(u64)active;
-    if(o->u[3]==0){ swr_audio_submit_at(pcm,SWR_AUDIO_FRAMES,block_end); o->u[6]+=5000000ull; block_end+=5000000ull; }
+    if(o->u[3]==0){ swr_audio_submit_src(o,pcm,SWR_AUDIO_FRAMES,block_end); o->u[6]+=5000000ull; block_end+=5000000ull; }
   }
   free(continuation);
   {extern void audren_signal_ready(int); audren_signal_ready(o->u[3]==0 && o->u[6]<=guest_ns()); }
