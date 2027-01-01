@@ -18,6 +18,7 @@ static int g_opt_null_trap;   /* null_trap= in the ini */
 const SwrModule* g_mod;
 GuestFn* g_disp;
 GuestFn swr_interp_entry;
+int g_pad_map[14]={1,0,3,2,7,8,9,10,6,4,13,11,14,12}, g_pad_deadzone=7000;   /* SDL button per Switch bit (pad_map) */
 char g_datadir[1024], g_exename[256], g_exedir[1024];
 volatile int g_quit;
 int g_frames;
@@ -168,6 +169,8 @@ static const char* ini_get(const char* k, const char* def){ for(int i=0;i<g_ini_
 static void ini_apply(const char* k, const char* v){
     if(!strcmp(k,"docked")) g_opt_docked=atoi(v);
     else if(!strcmp(k,"language")) g_opt_lang=atoi(v);
+    else if(!strcmp(k,"pad_deadzone")) g_pad_deadzone=atoi(v);
+    else if(!strcmp(k,"pad_map")){ const char* p=v; for(int i=0;i<14 && *p;i++){ g_pad_map[i]=atoi(p); p=strchr(p,','); if(!p) break; p++; } }
     else if(!strcmp(k,"keyboard_text")){ extern char g_opt_swkbd[64]; snprintf(g_opt_swkbd,sizeof g_opt_swkbd,"%s",v); }
     else if(!strcmp(k,"log")) g_verbose=atoi(v);
     else if(!strcmp(k,"diag")) g_opt_diag=atoi(v);
@@ -226,6 +229,8 @@ static const IniOpt INI_INPUT[]={
   {"mouse_right_stick","0","Right stick: 0 = IJKL, 1 = mouse (change with F1)"},
   {"mouse_sensitivity","1.00","Mouse sensitivity: F1 10%..500% goes from 5x to 1250x speed, on a curve so 100% stays close to before"},
   {"mouse_invert","0","Mouse inversion: 0 = normal, 1 = horizontal, 2 = vertical, 3 = both"},
+  {"pad_map","1,0,3,2,7,8,9,10,6,4,13,11,14,12","SDL button used for A,B,X,Y,L3,R3,L,R,+,-,Left,Up,Right,Down (set by the launcher)"},
+  {"pad_deadzone","7000","Stick dead zone, 0..20000"},
   {NULL,NULL,NULL}};
 
 static const IniOpt INI_GRAPHICS[]={
@@ -425,7 +430,7 @@ int swr_main(int argc, char** argv){
   snprintf(ini,sizeof ini,"%s%s.ini",g_exedir,g_exename); ini_open(ini);
   for(int i=1;i<argc;i++){ if(!strcmp(argv[i],"-v")) g_verbose=2; else if(!strncmp(argv[i],"--",2) && strchr(argv[i],'=')){ char k[256]; snprintf(k,sizeof k,"%s",argv[i]+2); char* e=strchr(k,'='); if(!e) continue; *e=0; backend_ini(k,e+1); if(!strcmp(k,"docked")) g_opt_docked=atoi(e+1); if(!strcmp(k,"fps_limit")){ g_opt_fps=atoi(e+1); if(g_opt_fps!=30 && g_opt_fps<60 && g_opt_fps!=0) g_opt_fps=60; } } }
   { extern int plat_identity_early(void); plat_identity_early(); }   /* before anything can land in the game's address range */
-  snprintf(g_datadir,sizeof g_datadir,"%s%s_data/",g_exedir,g_exename);
+  snprintf(g_datadir,sizeof g_datadir,"%sdata/",g_exedir);
   snprintf(g_hints_path,sizeof g_hints_path,"%s%s.hints",g_exedir,g_exename);
   pm_init(&g_hint_lock); pm_init(&g_flock);
   plat_install_crash_handler();

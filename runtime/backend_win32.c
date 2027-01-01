@@ -360,7 +360,8 @@ void video_present_rgba(const u32* px, int w, int h, int stride){ extern void gp
 
 static i32 axis(u64 b, int neg, int pos){ return ((b>>pos)&1? 32767:0) - ((b>>neg)&1? 32767:0); }
 
-static i32 dz(i32 v){ return (v>-7000 && v<7000)? 0 : v; }
+extern int g_pad_map[14], g_pad_deadzone;
+static i32 dz(i32 v){ return (v>-g_pad_deadzone && v<g_pad_deadzone)? 0 : v; }
 
 void video_poll(void){
   int focused=GetForegroundWindow()==g_hwnd && !g_controls_open;
@@ -382,11 +383,9 @@ void video_poll(void){
   if(xget && focused){
     for(DWORD i=0;i<4;i++){ XST s; if(xget(i,&s)) continue; XGP* g=&s.Gamepad; WORD x=g->wButtons;
       /* map by position like a Switch pad: A right (xbox B), B bottom (xbox A), X top, Y left */
-      if(x&0x2000) b|=1<<0; if(x&0x1000) b|=1<<1; if(x&0x8000) b|=1<<2; if(x&0x4000) b|=1<<3;
-      if(x&0x0040) b|=1<<4; if(x&0x0080) b|=1<<5; if(x&0x0100) b|=1<<6; if(x&0x0200) b|=1<<7;
+      { static const WORD xm[15]={0x1000,0x2000,0x4000,0x8000,0x20,0x400,0x10,0x40,0x80,0x100,0x200,1,2,4,8};   /* by SDL button number */
+        for(int k=0;k<14;k++) if(g_pad_map[k]>=0 && g_pad_map[k]<15 && (x&xm[g_pad_map[k]])) b|=1<<(k<8? k : k+2); }   /* bits 8, 9 are ZL/ZR */
       if(g->bLeftTrigger>60) b|=1<<8; if(g->bRightTrigger>60) b|=1<<9;
-      if(x&0x0010) b|=1<<10; if(x&0x0020) b|=1<<11;
-      if(x&0x0004) b|=1<<12; if(x&0x0001) b|=1<<13; if(x&0x0008) b|=1<<14; if(x&0x0002) b|=1<<15;
       if(!lx&&!ly){ lx=dz(g->sThumbLX); ly=dz(g->sThumbLY); } if(!rx&&!ry){ rx=dz(g->sThumbRX); ry=dz(g->sThumbRY); }
       break; }
   }

@@ -66,7 +66,8 @@ static void sdl_load(void){
   if(sdl.Init(0x2000 /* SDL_INIT_GAMECONTROLLER */)){ memset(&sdl,0,sizeof sdl); return; }
 }
 
-static i32 dz(i32 v){ return (v>-7000 && v<7000)? 0 : v; }
+extern int g_pad_map[14], g_pad_deadzone;
+static i32 dz(i32 v){ return (v>-g_pad_deadzone && v<g_pad_deadzone)? 0 : v; }
 
 static void pad_poll(u64* b, i32* lx, i32* ly, i32* rx, i32* ry){
   if(!sdl.Init) return;
@@ -78,8 +79,7 @@ static void pad_poll(u64* b, i32* lx, i32* ly, i32* rx, i32* ry){
     LOG("controllers: %s\n",sdl.Name(g_pad_gc)? sdl.Name(g_pad_gc) : "connected"); }
   SDLGC* g=g_pad_gc;
   /* SDL names buttons by Xbox position: A bottom, B right, X left, Y top */
-  static const struct { int sdl, bit; } m[]={{1,0},{0,1},{3,2},{2,3},{7,4},{8,5},{9,6},{10,7},{6,10},{4,11},{13,12},{11,13},{14,14},{12,15}};
-  for(unsigned i=0;i<sizeof m/sizeof m[0];i++) if(sdl.Button(g,m[i].sdl)) *b|=1ull<<m[i].bit;
+  for(int i=0;i<14;i++) if(g_pad_map[i]>=0 && sdl.Button(g,g_pad_map[i])) *b|=1ull<<(i<8? i : i+2);   /* bits 8, 9 are ZL/ZR */
   if(sdl.Axis(g,4)>7700) *b|=1ull<<8; if(sdl.Axis(g,5)>7700) *b|=1ull<<9;
   /* SDL's Y axes point down, the Switch's up */
   i32 x=sdl.Axis(g,0), y=-(i32)sdl.Axis(g,1), x2=sdl.Axis(g,2), y2=-(i32)sdl.Axis(g,3);
