@@ -105,4 +105,13 @@ Before building:
     cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
     cmake --build build
 
-This puts `LoM_Launcher`, `LoM` and `LoM_code.so/.dll` in the project root. Start `LoM_Launcher`, extract your own NSP on the Game tab (it fills `./data/exefs` and `./data/romfs`), then press PLAY. The runtime now reads `./data` instead of `./LoM_data`. The NSP must be the same game version the code in `src/` was generated from.
+This builds `LoM_Launcher` into the project root. Start it, choose your own NSP and `prod.keys` on the Game tab and press BUILD GAME: it checks the tools, fills `./data`, recompiles into `./src`, and builds `LoM` and `LoM_code.so/.dll`. Then press PLAY.
+
+CMake can build the game too:
+
+| Flag | Effect |
+|---|---|
+| `-DLOM_BUILD_GAME=ON` | build the game from `./src` (recompiles only if `./src` has no C files) |
+| `-DLOM_RECOMPILE=ON` | regenerate `./src` from `./data/exefs`, then build |
+
+The flags stay cached in `build/`; set them to `OFF` to turn them off. CMake does not extract NSP files.
