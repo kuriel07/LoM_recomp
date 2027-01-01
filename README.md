@@ -1,117 +1,106 @@
-# Switch2Recomp
+# Legend of Mana (Switch) Recompilation
 
-Static recompiler for Nintendo Switch and Switch 2 games, by MZ Labs. The game's code (ExeFS) is translated from
-ARM64 to C once and compiled into a native module for Windows or Linux. A C runtime emulates the Horizon OS services
-and the GPU. The game's data (RomFS) is read as it is.
+A static recompilation of the Nintendo Switch version of **Legend of Mana** into a native Windows or Linux program. You rebuild the game yourself from your own game image (`.nsp`) and your own `prod.keys`.
 
-This repository has the source only. No games, keys or firmware are included, and none are downloaded. You need your
-own dump of a game you own.
+**No game files, keys or firmware are included, and none are downloaded.** Use only a copy of the game that you own.
 
-Player manual (recompiling a game, controls, `.ini` options): `README.txt`.
-Code layout, logs and traces: `DEVELOPER_GUIDE.md`. Changes: `CHANGELOG.txt`.
+![Legend of Mana running on PC](https://github.com/kuriel07/LoM_recomp/blob/master/assets/scr1.jpg?raw=true)
 
-## Renderers
+## How it works
 
-The game's `.ini` picks one with `renderer=`:
+1. [nsromexefs](https://github.com/SirEdmundiumRockwell/nsromexefs) extracts `exefs/` and `romfs/` from your NSP into `./data`.
+2. `switchrecomp.py` translates the game's ARM64 code into C in `./src`.
+3. GCC compiles that code (`LoM_code.so` / `.dll`) and the runtime (`LoM` / `LoM.exe`).
 
-| Value | What it does | Platforms |
-| --- | --- | --- |
-| `opengl` (default) | The runtime's own GPU emulation, with Ampere (Switch 2) shaders lowered and turned into GLSL | Windows, Linux |
-| `vulkan` | The game's NVN calls drawn directly with Vulkan; shaders translated to SPIR-V while the game runs | Windows, Linux |
-| `eden` | The runtime's command processing feeding Eden's Vulkan GPU | Windows, Linux |
+The launcher, `LoM_Launcher`, runs all of these from one **BUILD GAME** button and also holds the game, graphics, performance, audio and controller settings.
 
-`renderer=vulkan` needs Python 3 and the .NET 10 runtime for its shader translator. The first time a shader is used it
-shows up about a second and a half later, and later runs read it from `<game>_nvn/cache`. On Linux it also needs
-`sudo sysctl vm.mmap_min_addr=0` once, because games read through NULL pointers and expect zeros there.
+## Requirements
 
-## Layout
+- Your own Legend of Mana `.nsp` and `prod.keys`
+- Git, CMake 3.20+, Python 3.8+, GCC
+- At least 5 GB of free disk space
+- An internet connection for the first CMake configure (it downloads Dear ImGui, stb and, if not installed, SDL2)
+
+## Build from source
+
+### Linux (Debian / Ubuntu)
+
+```bash
+sudo apt install build-essential git cmake python3 libsdl2-dev libgl-dev libx11-dev
+git clone https://github.com/kuriel07/LoM_recomp.git
+cd LoM_recomp
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build -j
+./LoM_Launcher
+```
+
+The Linux `nsromexefs` binary is in `tools/nsromexefs/`.
+
+### Windows (MSYS2)
+
+1. Install [MSYS2](https://www.msys2.org/) and open the **MSYS2 UCRT64** shell.
+2. Install the tools:
+
+   ```bash
+   pacman -S git mingw-w64-ucrt-x86_64-{gcc,cmake,ninja,python,SDL2}
+   ```
+
+3. Clone and build:
+
+   ```bash
+   git clone https://github.com/kuriel07/LoM_recomp.git
+   cd LoM_recomp
+   cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+   cmake --build build
+   ```
+
+4. Download the Windows CLI from the [nsromexefs releases](https://github.com/SirEdmundiumRockwell/nsromexefs/releases) and save it as `tools/nsromexefs/nsromexefs.exe`.
+5. Start the launcher from the same shell, so it can find GCC and Python:
+
+   ```bash
+   ./LoM_Launcher.exe
+   ```
+
+## Build the game in the launcher
+
+1. On the **Game** tab, press **Check requirements**.
+2. Enter the paths of your `.nsp` and `prod.keys`, or drag both files onto the window.
+3. Press **BUILD GAME** and wait for the progress bar to finish.
+4. Press **PLAY**.
+
+To rebuild from an existing `./data`, leave the NSP field empty. Tick **Recompile** to regenerate `./src`.
+
+## Build the game with CMake only
+
+Put your extracted `exefs/` and `romfs/` folders in `./data`, then:
+
+```bash
+cmake -S . -B build -DLOM_RECOMPILE=ON
+cmake --build build
+```
+
+| Option | Effect |
+|---|---|
+| `LOM_BUILD_GAME=ON` | Also builds the game from `./src` (recompiles only if `./src` has no C files) |
+| `LOM_RECOMPILE=ON` | Regenerates `./src` from `./data/exefs`, then builds |
+
+CMake remembers these options in `build/`. Set them back to `OFF` to build only the launcher. CMake does not extract NSP files.
+
+## Folders
 
 | Path | Contents |
-| --- | --- |
-| `switchrecomp.py`, `a64.py`, `codegen.py`, `nxloader.py`, `brt.py`, `tools_sym.py` | The recompiler (Python 3) |
-| `runtime/` | The runtime (C): kernel, IPC, services, GPU, audio, video, window backends |
-| `runtime/nvn/` | The Vulkan renderer (NVN layer) |
-| `runtime/edenvk/` | The Eden renderer: Eden's video_core and shader_recompiler with the glue to our runtime |
-| `tools/nxshader/` | The live shader translator used by `renderer=vulkan` |
-| `tool/` | The GUI (`SwitchRecomp.exe`) and the install helpers |
-| `tests/` | Unit and regression tests (`REGRESSION.md`) |
-
-## Building
-
-Requirements on Linux (Debian/Ubuntu names):
-
-```sh
-sudo apt install build-essential python3 libsdl2-dev libx11-dev libgl-dev libegl-dev \
-    mingw-w64 gcc-mingw-w64-x86-64-win32 cmake ninja-build glslang-tools
-```
-
-The Windows builds are cross-compiled with the win32 thread model variant of `x86_64-w64-mingw32-gcc`.
-
-The two Vulkan renderers are static libraries built first. Each is optional: without it the runtime builds with the
-other renderers.
-
-```sh
-python3 tools/build_nvn.py              # renderer=vulkan, Windows: build/nvn/libnvn.a
-python3 tools/build_nvn.py --linux      # renderer=vulkan, Linux:   build/nvn_lin/libnvn.a
-
-cmake -S runtime/edenvk -B runtime/edenvk/build -G Ninja && ninja -C runtime/edenvk/build    # renderer=eden, Linux
-cmake -S runtime/edenvk -B runtime/edenvk/buildw -G Ninja \
-      -DCMAKE_TOOLCHAIN_FILE=runtime/edenvk/mingw.cmake && ninja -C runtime/edenvk/buildw     # renderer=eden, Windows
-# then copy libedenvk.a and libsirit.a into runtime/edenvk/lin/ or runtime/edenvk/win/
-```
-
-`tools/build_nvn.py` expects Vulkan-Headers in `external/deps/Vulkan-Headers` (or `VULKAN_SDK`).
-
-Then the runtimes, from the repository root:
-
-```sh
-python3 switchrecomp.py --build-runtime --target win64 --backend win32 --cc x86_64-w64-mingw32-gcc
-python3 switchrecomp.py --build-runtime --target linux --backend x11   --cc gcc
-```
-
-The results go to `bin/`.
-
-## Recompiling a game
-
-```sh
-python3 switchrecomp.py /path/to/game -o MyGame
-```
-
-`/path/to/game` holds the `exefs/` and `romfs/` folders extracted from a legally owned copy. `README.txt` has the
-full steps and the options.
-
-## License
-
-SwitchRecomp is under the GNU AGPL v3 (`LICENSE.txt`) with the additional terms in `NOTICE.txt`: copies, forks and
-derived works keep the credit to "SwitchRecomp by MZ Labs" and the startup screen. The code from Eden is
-GPL-3.0-or-later, and a runtime built with `renderer=eden` is a GPL-3.0 work. Third-party components keep their own
-licenses; `NOTICE.txt` lists them.
-
-## Building LoM with the launcher
-
-Needs CMake 3.20+, Python 3 and GCC. The first configure downloads Dear ImGui and stb (and SDL2 if it is not installed).
-
-- Linux: `sudo apt install build-essential cmake python3 libsdl2-dev libgl-dev libx11-dev`
-- Windows (MSYS2 UCRT64 shell): `pacman -S mingw-w64-ucrt-x86_64-{gcc,cmake,ninja,python,SDL2}`
-
-Before building:
-
-| Path | Content |
 |---|---|
-| `src/` | recompiled C files (the contents of `LoM_build`) |
-| `tools/nsromexefs/nsromexefs[.exe]` | the [nsromexefs](https://github.com/SirEdmundiumRockwell/nsromexefs) CLI (on Linux: `chmod +x`) |
-| `assets/launcher/background.png` | launcher background (optional) |
+| `data/` | Extracted game files (yours, not committed) |
+| `src/` | Generated C code |
+| `runtime/` | C runtime: system services, GPU, audio, input |
+| `launcher/` | Launcher (C++, Dear ImGui, SDL2) |
+| `tools/` | Build scripts and nsromexefs |
+| `assets/` | Launcher background and screenshots |
 
-    cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
-    cmake --build build
+## Credits and license
 
-This builds `LoM_Launcher` into the project root. Start it, choose your own NSP and `prod.keys` on the Game tab and press BUILD GAME: it checks the tools, fills `./data`, recompiles into `./src`, and builds `LoM` and `LoM_code.so/.dll`. Then press PLAY.
+This project is a fork of [Switch2Recomp](https://github.com/SwitchRECOMP-Dev/Switch2RECOMP). **SwitchRecomp by MZ Labs.**
 
-CMake can build the game too:
+It is licensed under the GNU AGPL v3 ([LICENSE.txt](LICENSE.txt)) with the additional terms in [NOTICE.txt](NOTICE.txt), which require forks to keep the credit above and the SwitchRECOMP startup screen. Third-party components keep their own licenses.
 
-| Flag | Effect |
-|---|---|
-| `-DLOM_BUILD_GAME=ON` | build the game from `./src` (recompiles only if `./src` has no C files) |
-| `-DLOM_RECOMPILE=ON` | regenerate `./src` from `./data/exefs`, then build |
-
-The flags stay cached in `build/`; set them to `OFF` to turn them off. CMake does not extract NSP files.
+This is an unofficial fan project, not affiliated with or endorsed by Square Enix or Nintendo. Legend of Mana belongs to its owners.
