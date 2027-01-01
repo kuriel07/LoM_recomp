@@ -30,17 +30,16 @@ if(MINGW)
 endif()
 add_custom_command(TARGET LoM_Launcher POST_BUILD COMMAND ${CMAKE_COMMAND} -E copy $<TARGET_FILE:LoM_Launcher> ${CMAKE_SOURCE_DIR})
 
-if(WIN32)
-  set(EXT .exe)
-  set(RT runtime_win64_win32.exe)
-else()
-  set(EXT "")
-  set(RT runtime_linux_x11)
+option(LOM_BUILD_GAME "Also build the game (runtime + ./src) with the launcher" OFF)
+option(LOM_RECOMPILE "Regenerate ./src from ./data/exefs first (implies LOM_BUILD_GAME)" OFF)
+set(ARGS --cc ${CMAKE_C_COMPILER})
+if(LOM_RECOMPILE)
+  list(APPEND ARGS --recompile)
+  set(LOM_BUILD_GAME ON CACHE BOOL "" FORCE)
 endif()
-add_custom_target(runtime ALL
-  COMMAND ${Python3_EXECUTABLE} switchrecomp.py --build-runtime --cc ${CMAKE_C_COMPILER}
-  COMMAND ${CMAKE_COMMAND} -E copy bin/${RT} LoM${EXT}
-  WORKING_DIRECTORY ${CMAKE_SOURCE_DIR} VERBATIM)
-add_custom_target(gamecode ALL
-  COMMAND ${Python3_EXECUTABLE} tools/build_code.py --cc ${CMAKE_C_COMPILER}
-  WORKING_DIRECTORY ${CMAKE_SOURCE_DIR} VERBATIM)
+if(LOM_BUILD_GAME)
+  set(IN_ALL ALL)
+endif()
+add_custom_target(game ${IN_ALL}
+  COMMAND ${Python3_EXECUTABLE} -u tools/pipeline.py ${ARGS}
+  WORKING_DIRECTORY ${CMAKE_SOURCE_DIR} USES_TERMINAL VERBATIM)

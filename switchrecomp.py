@@ -437,6 +437,7 @@ def main():
     ap.add_argument('--native', action='store_true', help='optimize for THIS processor (-march=native)')
     ap.add_argument('--no-build', action='store_true', help='only generate the C code and copy the game data')
     ap.add_argument('--keep-c', action='store_true', help=argparse.SUPPRESS)   # the C is always kept, for rebuilds
+    ap.add_argument('--src', help='only write the C code into this folder (no data copy, no build)')
     ap.add_argument('--interp-only', action='store_true', help='(diagnostics) no recompilation, everything interpreted')
     ap.add_argument('--runtime', help='use an already built runtime (.exe) instead of building it')
     ap.add_argument('--build-runtime', action='store_true', help='build bin/runtime_<target>_<backend> with GCC and exit')
@@ -458,6 +459,7 @@ def main():
     if not a.input: ap.error('the game folder or .nro file is required')
     # check the compiler first, not after minutes of translation
     cc = None
+    if a.src: a.no_build = True
     if not a.no_build:
         cc = find_cc(a.cc, target_win)
         if not cc: raise SystemExit('C compiler not found: %s' % a.cc if a.cc else 'No C compiler found (gcc, clang or tcc).')
@@ -495,10 +497,11 @@ def main():
     else:
         say('Analyzing the code...')
         prog.analyze(say)
-    build = base + '_build'
+    build = os.path.abspath(a.src) if a.src else base + '_build'
     os.makedirs(build, exist_ok=True)
     say('Translating ARM64 to C...')
     files = gen_module(prog, mods, npdm, build, title, a.chunk, say)
+    if a.src: return
     datadir = base + '_data'
     copy_data(mods, npdm, romfs, a.input, datadir, say)
     if not os.path.exists(base + '.ini'):
