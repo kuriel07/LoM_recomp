@@ -86,3 +86,23 @@ SwitchRecomp is under the GNU AGPL v3 (`LICENSE.txt`) with the additional terms 
 derived works keep the credit to "SwitchRecomp by MZ Labs" and the startup screen. The code from Eden is
 GPL-3.0-or-later, and a runtime built with `renderer=eden` is a GPL-3.0 work. Third-party components keep their own
 licenses; `NOTICE.txt` lists them.
+
+## Building LoM with the launcher
+
+Needs CMake 3.20+, Python 3 and GCC. The first configure downloads Dear ImGui and stb (and SDL2 if it is not installed).
+
+- Linux: `sudo apt install build-essential cmake python3 libsdl2-dev libgl-dev libx11-dev`
+- Windows (MSYS2 UCRT64 shell): `pacman -S mingw-w64-ucrt-x86_64-{gcc,cmake,ninja,python,SDL2}`
+
+Before building:
+
+| Path | Content |
+|---|---|
+| `src/` | recompiled C files (the contents of `LoM_build`) |
+| `tools/nsromexefs/nsromexefs[.exe]` | the [nsromexefs](https://github.com/SirEdmundiumRockwell/nsromexefs) CLI (on Linux: `chmod +x`) |
+| `assets/launcher/background.png` | launcher background (optional) |
+
+    cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+    cmake --build build
+
+This puts `LoM_Launcher`, `LoM` and `LoM_code.so/.dll` in the project root. Start `LoM_Launcher`, extract your own NSP on the Game tab (it fills `./data/exefs` and `./data/romfs`), then press PLAY. The runtime now reads `./data` instead of `./LoM_data`. The NSP must be the same game version the code in `src/` was generated from.
