@@ -5,6 +5,7 @@
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
@@ -61,24 +62,45 @@ static int run(const std::vector<fs::path>& a){
 }
 
 static std::atomic<int> job{0};   // 0 idle, 1 running, 2 done, 3 failed
-static void extract(fs::path nsp, fs::path keys){
-  std::error_code e; fs::path tmp=root/"data_tmp"; fs::remove_all(tmp,e);
+static std::mutex mx; static std::string logText,stepName="Idle"; static float progress=0;
+static std::string quote(const std::string& s){
 #ifdef _WIN32
-  fs::path tool=root/"tools"/"nsromexefs"/"nsromexefs.exe";
+  return "\""+s+"\"";
 #else
-  fs::path tool=root/"tools"/"nsromexefs"/"nsromexefs";
+  std::string q="'"; for(char c:s) q+=c=='\''?std::string("'\\''"):std::string(1,c); return q+"'";
 #endif
-  bool ok=run({tool,"dump",nsp,"-o",tmp,"-k",keys})==0;
-  if(ok){ ok=false; fs::path found;
-    if(hasData(tmp)) found=tmp;
-    else for(auto& d: fs::recursive_directory_iterator(tmp,e)) if(d.is_directory()&&hasData(d.path())){ found=d.path(); break; }
-    if(!found.empty()){ fs::path data=root/"data";
-      // keep anything already in data/ (fonts etc.), replace only exefs and romfs
-      fs::create_directories(data,e); ok=true;
-      for(const char* n: {"exefs","romfs"}){ fs::remove_all(data/n,e); fs::rename(found/n,data/n,e); if(e) ok=false; } } }
-  if(ok) fs::remove_all(tmp,e);
-  job=ok?2:3;
 }
+static FILE* openCmd(std::string c){
+  c+=" 2>&1";
+#ifdef _WIN32
+  return _wpopen(fs::u8path("\""+c+"\"").c_str(),L"r");
+#else
+  return popen(c.c_str(),"r");
+#endif
+}
+static int closeCmd(FILE* f){
+#ifdef _WIN32
+  return _pclose(f);
+#else
+  return pclose(f);
+#endif
+}
+static std::string findPython(){
+  for(const char* p: {"python3","python","py -3"}){ FILE* f=openCmd(std::string(p)+" -c \"print(3//1)\""); if(!f) continue;
+    char b[16]={0}; bool ok=fgets(b,sizeof b,f)&&b[0]=='3'; if(closeCmd(f)==0&&ok) return p; }
+  return ""; }
+static void pipeline(std::string args){
+  std::string py=findPython(); int rc=-1;
+  if(py.empty()){ std::lock_guard<std::mutex> l(mx); logText+="Python 3 not found. Install it and add it to PATH.\n"; }
+  else if(FILE* f=openCmd(py+" -u "+quote(s8(root/"tools"/"pipeline.py"))+args)){
+    char b[2048]; int i=0,n=1;
+    while(fgets(b,sizeof b,f)){ std::lock_guard<std::mutex> l(mx); float p; int used=0;
+      if(sscanf(b,"@STEP %d %d %n",&i,&n,&used)==2){ stepName=std::to_string(i+1)+"/"+std::to_string(n)+" "+(b+used); progress=(float)i/n; }
+      else if(sscanf(b,"@PROGRESS %f",&p)==1) progress=(i+p)/n;
+      else { logText+=b; if(logText.size()>20000) logText.erase(0,logText.size()-15000); } }
+    rc=closeCmd(f); }
+  if(rc==0){ std::lock_guard<std::mutex> l(mx); progress=1; }
+  job=rc==0?2:3; }
 
 static const char* BTN[]={"A","B","X","Y","L3","R3","L","R","+","-","D-Left","D-Up","D-Right","D-Down"};
 static const char* PADDEF="1,0,3,2,7,8,9,10,6,4,13,11,14,12";
@@ -96,7 +118,7 @@ int main(int, char**){
   GLuint bg=0; { std::ifstream f(root/"assets"/"launcher"/"background.png",std::ios::binary);
     std::string b((std::istreambuf_iterator<char>(f)),{}); int x,y,n; unsigned char* px=stbi_load_from_memory((const unsigned char*)b.data(),(int)b.size(),&x,&y,&n,4);
     if(px){ glGenTextures(1,&bg); glBindTexture(GL_TEXTURE_2D,bg); glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MIN_FILTER,GL_LINEAR); glTexImage2D(GL_TEXTURE_2D,0,GL_RGBA,x,y,0,GL_RGBA,GL_UNSIGNED_BYTE,px); stbi_image_free(px); } }
-  std::string nsp,keys=s8(root/"prod.keys"),msg; std::thread worker; SDL_GameController* pad=nullptr;
+  std::string nsp,keys=s8(root/"prod.keys"); bool recomp=false; std::thread worker; SDL_GameController* pad=nullptr;
   int binding=-1,forceTab=-1; bool quit=false,play=false,ready=hasData(root/"data");
   if(!ready) forceTab=0;
   std::vector<int> map; auto readMap=[&]{ map.clear(); std::string m=get("pad_map",PADDEF)+","; for(size_t p=0,q;(q=m.find(',',p))!=std::string::npos;p=q+1) map.push_back(atoi(m.substr(p,q-p).c_str())); map.resize(14,-1); }; readMap();
@@ -107,7 +129,7 @@ int main(int, char**){
       if(ev.type==SDL_DROPFILE){ std::string p=ev.drop.file; std::string x=fs::u8path(p).extension().string(); if(x==".nsp"||x==".NSP") nsp=p; else if(x==".keys") keys=p; SDL_free(ev.drop.file); }
       if(ev.type==SDL_CONTROLLERBUTTONDOWN && binding>=0){ map[binding]=ev.cbutton.button; writeMap(); binding=-1; } }
     if(!pad||!SDL_GameControllerGetAttached(pad)){ if(pad) SDL_GameControllerClose(pad); pad=nullptr; for(int i=0;i<SDL_NumJoysticks()&&!pad;i++) if(SDL_IsGameController(i)) pad=SDL_GameControllerOpen(i); }
-    if(job>1){ worker.join(); msg=job==2?"Extraction finished.":"Extraction failed. Check the NSP, prod.keys and tools/nsromexefs."; job=0; ready=hasData(root/"data"); }
+    if(job>1){ worker.join(); { std::lock_guard<std::mutex> l(mx); stepName=job==2?"Finished":"Failed (see log)"; } if(job==2){ nsp.clear(); recomp=false; } job=0; ready=hasData(root/"data"); }
     ImGui_ImplOpenGL3_NewFrame(); ImGui_ImplSDL2_NewFrame(); ImGui::NewFrame();
     ImVec2 sz=ImGui::GetIO().DisplaySize;
     if(bg) ImGui::GetBackgroundDrawList()->AddImage((ImTextureID)(intptr_t)bg,ImVec2(0,0),sz);
@@ -116,13 +138,24 @@ int main(int, char**){
     ImGui::BeginChild("body",ImVec2(0,-48));
     if(ImGui::BeginTabBar("tabs")){
       if(ImGui::BeginTabItem("Game",nullptr,forceTab==0?ImGuiTabItemFlags_SetSelected:0)){
-        ImGui::TextColored(ready?ImVec4(0,1,0,1):ImVec4(1,.5f,0,1),ready?"Game data found in ./data":"./data is missing or incomplete: extract your NSP below.");
-        ImGui::TextWrapped("Type a path, or drag and drop the .nsp and prod.keys onto this window.");
+        ImGui::TextColored(ready?ImVec4(0,1,0,1):ImVec4(1,.5f,0,1),ready?"Game data found in ./data":"./data is missing or incomplete: choose your NSP below and press BUILD GAME.");
+        ImGui::TextWrapped("Type a path, or drag and drop the .nsp and prod.keys onto this window. Leave NSP empty to rebuild from ./data.");
         ImGui::BeginDisabled(job==1);
         ImGui::InputText("NSP file",&nsp); ImGui::InputText("prod.keys",&keys);
-        std::error_code e;
-        if(ImGui::Button("Extract to ./data") ){ if(fs::is_regular_file(fs::u8path(nsp),e)&&fs::is_regular_file(fs::u8path(keys),e)){ job=1; msg="Extracting, please wait..."; worker=std::thread(extract,fs::u8path(nsp),fs::u8path(keys)); } else msg="NSP or prod.keys not found."; }
-        ImGui::EndDisabled(); ImGui::TextWrapped("%s",msg.c_str()); ImGui::Separator();
+        ImGui::Checkbox("Recompile (replaces ./src)",&recomp);
+        auto start=[&](bool checkOnly){ std::string a;
+          if(!nsp.empty()) a+=" --nsp "+quote(nsp)+" --keys "+quote(keys);
+          if(recomp) a+=" --recompile";
+          if(checkOnly) a+=" --check";
+          { std::lock_guard<std::mutex> l(mx); logText.clear(); stepName=checkOnly?"Checking":"Starting"; progress=0; }
+          job=1; worker=std::thread(pipeline,a); };
+        if(ImGui::Button("BUILD GAME")) start(false);
+        ImGui::SameLine(); if(ImGui::Button("Check requirements")) start(true);
+        ImGui::EndDisabled();
+        { std::lock_guard<std::mutex> l(mx);
+          ImGui::ProgressBar(progress,ImVec2(-1,0),stepName.c_str());
+          ImGui::BeginChild("log",ImVec2(0,140),true); ImGui::TextUnformatted(logText.c_str()); if(job==1) ImGui::SetScrollHereY(1); ImGui::EndChild(); }
+        ImGui::Separator();
         combo("Language","language","1",{"Japanese","English","French","German","Italian","Spanish","Chinese","Korean"},{"0","1","2","3","4","5","6","7"});
         std::string name=get("keyboard_text","Player"); if(ImGui::InputText("Default name",&name)) set("keyboard_text",name);
         ImGui::EndTabItem(); }
@@ -153,7 +186,7 @@ int main(int, char**){
       ImGui::EndTabBar(); }
     forceTab=-1; ImGui::EndChild();
     bool built=fs::exists(root/"LoM" EXE)&&fs::exists(root/CODE);
-    if(!built) ImGui::TextUnformatted("Game binaries not built yet (see README).");
+    if(!built) ImGui::TextUnformatted("Not built yet: press BUILD GAME on the Game tab.");
     else if(!ready){ if(ImGui::Button("Game data missing: go to Game tab")) forceTab=0; }
     ImGui::BeginDisabled(!ready||!built||job==1);
     if(ImGui::Button("PLAY",ImVec2(160,32))){ ready=hasData(root/"data"); if(ready){ play=true; quit=true; } else forceTab=0; }
