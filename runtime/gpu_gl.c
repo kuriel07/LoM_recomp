@@ -1969,8 +1969,9 @@ static void apply_state(GpuChannel* ch){
     if((vt[2]!=0.0f || vt[5]!=0.0f) && !getenv("SWR_DEPTH_REGS")){ float red= (r[0x35F]&1)? 0.0f : 1.0f; n=vt[5]-vt[2]*red; f=vt[5]+vt[2];
       if(fabsf_(n)<1e-6f) n=0.0f; if(fabsf_(n-1.0f)<1e-6f) n=1.0f; if(fabsf_(f)<1e-6f) f=0.0f; if(fabsf_(f-1.0f)<1e-6f) f=1.0f; }
     glDepthRangeIndexed(0,n,f);
-    if(r[0x380]&1){ u32 xs=r[0x381], ys=origin_scissor_y(r[0x382],oh); glEnable(GL_SCISSOR_TEST); glScissorIndexed(0,(GLint)((xs&0xFFFF)*g_draw_scale),(GLint)((ys&0xFFFF)*g_draw_scale),(GLsizei)(((xs>>16)-(xs&0xFFFF))*g_draw_scale+0.5f),(GLsizei)(((ys>>16)-(ys&0xFFFF))*g_draw_scale+0.5f)); }
-    else glDisable(GL_SCISSOR_TEST); } }
+    /* the test stays on whatever 0x380 says: NVN only writes the rectangle (chan_init makes it full until then) */
+    { u32 xs=r[0x381], ys=origin_scissor_y(r[0x382],oh); glEnable(GL_SCISSOR_TEST); glScissorIndexed(0,(GLint)((xs&0xFFFF)*g_draw_scale),(GLint)((ys&0xFFFF)*g_draw_scale),(GLsizei)(((xs>>16)-(xs&0xFFFF))*g_draw_scale+0.5f),(GLsizei)(((ys>>16)-(ys&0xFFFF))*g_draw_scale+0.5f));
+      if((xs&0xFFFF) || (ys&0xFFFF)){ static int said; if(said<8){ said++; LOG("gpu: scissor clip x=%u..%u y=%u..%u (guest enable=%u)\n",xs&0xFFFF,xs>>16,ys&0xFFFF,ys>>16,r[0x380]&1); } } } } }
   /* raster state (winding flips with the Y flip) */
   { float w=2*fabsf_(sx), h=2*fabsf_(sy); int yflip= ((w<1||h<1)? 0 : (sy<0)) ^ (oh? 1 : 0);
     GRP(1, r[0x646],r[0x647],r[0x648],r[0x36B],r[0x372],r[0x55B],r[0x56F],(u32)yflip){
@@ -2747,6 +2748,7 @@ static void tr_draw(GpuChannel* ch, Sh* vs, Sh* fs, u64 vsa, u64 fsa, int indexe
     trace_note("  z %llx %ux%u fmt=%x test=%u func=%x write=%u stencil=%u zscale=%.9g ztrans=%.9g range=%.9g..%.9g mode=%u\n",(unsigned long long)g_zt->gva,g_zt->w,g_zt->h,g_zt->fkey,r[0x4B3],r[0x4C3],r[0x4BA],r[0x4E0],vt[2],vt[5],dn,df,r[0x35F]&1); }
   trace_note("  blend en=%u,%u indep=%u common[sep=%u eq=%x src=%x dst=%x eqa=%x srca=%x dsta=%x] ind0[%x %x %x %x %x %x %x] mask=%x/%x common=%u srgb=%u alphatest=%u f=%x ref=%.3f cull=%u/%x front=%x vp(%.0f,%.0f,%.0f,%.0f) origin=%x yctl=%x vpctl=%x\n",
     r[0x4D8],r[0x4D9],r[0x4B9],r[0x4CF],r[0x4D0],r[0x4D1],r[0x4D2],r[0x4D3],r[0x4D4],r[0x4D6],r[0x780],r[0x781],r[0x782],r[0x783],r[0x784],r[0x785],r[0x786],r[0x680],r[0x681],r[0x3E4],r[0x4B8],r[0x4BB],r[0x4C5],ref,r[0x646],r[0x648],r[0x647],vt[0],vt[1],vt[3],vt[4],r[0x4EB],r[0x5E4],r[0x35F]);
+  trace_note("  scissor en=%u x=%u..%u y=%u..%u\n",r[0x380]&1,r[0x381]&0xFFFF,r[0x381]>>16,r[0x382]&0xFFFF,r[0x382]>>16);
   tr_shader(vsa,vs,ST_VS); if(fsa) tr_shader(fsa,fs,ST_FS);
   tr_textures(ch,0,vs); if(fsa) tr_textures(ch,4,fs);
   if(count<=6){ /* fullscreen passes (tonemap, fog, lighting): dump their constants */

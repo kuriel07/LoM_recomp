@@ -295,6 +295,9 @@ static void chan_init(GpuChannel* c, u32 id){
   /* hw reset values that NVN/deko3d rely on and never write. sRGB writes are on by default, if not sRGB targets
      get stored linear and look too dark */
   c->r3d[0x4B8]=1;
+  /* NVN has no scissor enable call: it only writes the rectangle and relies on the test already being on.
+     full rectangle until the game writes one, an empty one would discard every draw */
+  c->r3d[0x380]=1; c->r3d[0x381]=0xFFFF0000u; c->r3d[0x382]=0xFFFF0000u;
   /* gba classics leaves the color masks at reset. zero masks discarded every sprite, including the loading UI.
      initialize once; explicit masks from the game still replace these values */
   for(int i=0;i<8;i++) c->r3d[0x680+i]=0x1111;
