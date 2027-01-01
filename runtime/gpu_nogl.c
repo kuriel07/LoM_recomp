@@ -22,6 +22,7 @@ void gpu_gl_rec_finish(void){}
 void gpu_gl_rt_flush(u64 a){ (void)a; }
 
 void gpu_gl_rt_reload(u64 a){ (void)a; }
+void gpu_gl_tex_written(u64 a,u64 n){ (void)a; (void)n; }
 
 void gpu_gl_trace(const char* s){ (void)s; }
 char g_tr_crumb[160];

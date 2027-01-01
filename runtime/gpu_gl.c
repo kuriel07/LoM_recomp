@@ -212,6 +212,7 @@ typedef struct Tex {
   u64* seen; u32 nseen;   /* assembled textures: which RT (and write count) each layer/level was copied from */
   struct RtHist* hist; u32 nhist;   /* last draws into this RT (small RTs only), for F5 traces */
   u32 huge_w, huge_h;   /* a texture too big for the host: the size the game gave it */
+  u8 zero0; u32 zero_frame;   /* created from memory that was all zero: log it when data shows up */
   u32 skip; u64* lhash; u8* lmask; u32 vt_next;   /* virtual textures: top mips left out, per layer hash, layers to upload */
   struct Tex* next;
 } Tex;
@@ -232,6 +233,7 @@ static u32 TD(const Tex* t, u32 v){ return swr_scaled_dim(v,TS(t)); }
 
 #define TEXH 4096
 static Tex* texh[TEXH]; static u32 g_frame;
+static u32 poll_gap(u32 gap);
 
 static u32 hkey(u64 a){ return (u32)((a>>8)^(a>>20))&(TEXH-1); }
 
@@ -512,9 +514,10 @@ static u64 fast_hash(const u8* p, u64 size, int sampled){
 static u64 sample_hash(u64 gva, u64 len); static int g_nosample;
 
 static u64 mem_hash(u64 gva, u64 size){
-  /* quick sample: one word per 64 bytes + the first 4K */
+  /* one word per 128 bytes missed 3 of 4 rewrites of one row of a block-linear palette (the 16 byte pieces of a row sit 32-512 bytes apart),
+     so those sprites drew with an empty palette. a full hash is 0.1 ms per 2 MB: exact up to 16 MB, sampled above */
   u64 h=1469598103934665603ull; u8* p=gmem_ptr(gva,size);
-  if(p) return fast_hash(p,size,1);
+  if(p) return fast_hash(p,size,size>(16u<<20)? 1 : 0);
   for(u64 o=0;o<size;o+=4096){ u64 v[8]; gmem_read(gva+o,v,size-o<64? size-o : 64); for(int i=0;i<8;i++){ h^=v[i]; h*=1099511628211ull; } }
   return h; }
 
@@ -943,15 +946,16 @@ static Tex* tex_from_tic_(u32* tic){
         if(g_tex_bud_frame!=g_frame){ g_tex_bud_frame=g_frame; g_tex_bud=24u<<20; }
         /* stable for a long time: cheap sampled check every 20 frames, sampled hash check every 120 */
         if(g_nosample<0) g_nosample=getenv("SWR_NO_SAMPLE_CHECK")!=NULL;
-        if(!g_nosample && t->stable>=40 && t->size>=16384 && (i32)(g_frame-t->tfull)<120){
+        if(!g_nosample && t->stable>=40 && t->size>(16u<<20) && (i32)(g_frame-t->tfull)<120){
           u64 sh=sample_hash(gva,t->size); t->frame_checked=g_frame;
-          if(sh==t->shash){ t->next_check=g_frame+20+((u32)(gva>>9)&7); return t; }
+          if(sh==t->shash){ t->next_check=g_frame+poll_gap(20)+((u32)(gva>>9)&7); return t; }
           t->stable=0; }
         if(g_tex_bud>0 || t->stable<4){ t->frame_checked=g_frame; g_tex_bud-=(i64)(t->size>>(t->size>65536? 1 : 0)); st_tex_chk+=t->size;
-          u64 hh=mem_hash(gva,t->size); if(hh!=t->hash){ t->hash=hh; tex_upload(t); t->stable=0; } else if(t->stable<100000) t->stable++;
+          u64 hh=mem_hash(gva,t->size); if(hh!=t->hash){ u32 ws=t->stable; t->hash=hh; tex_upload(t); t->stable=0;
+            if(ws>=40){ static int sl; if(sl<20){ sl++; LOG("gpu: texture %ux%u at %llx changed after %u unchanged checks (frame %u)\n",t->w,t->h,(unsigned long long)gva,ws,g_frame); } } if(t->zero0){ t->zero0=0; LOG("gpu: texture at %llx was all zero when created, data arrived %u frames later\n",(unsigned long long)gva,g_frame-t->zero_frame); } } else if(t->stable<100000) t->stable++;
           tex_ww_note(t);
           if(t->stable>=39 && t->size>=16384){ t->shash=sample_hash(gva,t->size); t->tfull=g_frame; }
-          t->next_check=g_frame+(t->stable<4? 4 : t->stable<12? 8 : 20)+((u32)(gva>>9)&3); } }
+          t->next_check=g_frame+poll_gap(t->stable<4? 4 : t->stable<12? 8 : 20)+((u32)(gva>>9)&3); } }
       return t; } }
   { /* debug: a texture that lives inside an RT is being read from memory */
     static int nd; if(nd<24 && g_verbose>=2){ for(int k=0;k<TEXH && nd<24;k++) for(Tex* q=texh[k];q;q=q->next){ if(!q->is_rt || q->gva==~0ull) continue;
@@ -978,6 +982,8 @@ static Tex* tex_from_tic_(u32* tic){
   u64 sz=0; u32 dd= target==GL_TEXTURE_3D? d : 1; for(u32 l=0;l<levels;l++) sz+=bl? bl_level_size(w,h,dd,&f,bh,bd,l,NULL) : (u64)pitch*((h+f.bh-1)/f.bh);
   if(target!=GL_TEXTURE_3D){ if(bl && d>1) sz=layer_stride(sz,bh,bd,g_new_tws); sz*=d; }
   t->size=sz; t->hash=mem_hash(gva,sz); t->frame_checked=g_frame; t->last_used=g_frame;
+  { static unsigned zl; if(zl<40){ u8* zp=gmem_ptr(gva,sz); if(zp && sz>=8){ int z=1; for(u64 zo=0;zo+8<=sz;zo+=8) if(*(u64*)(zp+zo)){ z=0; break; }
+      if(z){ zl++; t->zero0=1; t->zero_frame=g_frame; LOG("gpu: texture %ux%u at %llx (%llu bytes, format key %u) created from memory that is all zero (frame %u)\n",w,h,(unsigned long long)gva,(unsigned long long)sz,fkey,g_frame); } } } }
   tex_upload(t); tex_ww_note(t);
   return t; }
 
@@ -2496,12 +2502,27 @@ void cs_mem_need(u64 a, u64 n); extern volatile int g_cs_any;
 
 /* cheap check for big ranges: first/last 64 bytes + 62 spread out 32 byte blocks (~2K read). good for catching a
    new level loaded over old data, not small edits, the full check handles those */
+/* gpu_engines.c: a DMA copy wrote [gva, gva+len). every cached texture overlapping it gets a full check at its next use */
+void gpu_gl_tex_written(u64 gva, u64 len){
+  static unsigned said;
+  for(int k=0;k<TEXH;k++) for(Tex* t=texh[k];t;t=t->next){
+    if(t->is_rt || t->gva==~0ull || t->gva>=gva+len || t->gva+t->size<=gva) continue;
+    t->stable=0; t->next_check=g_frame; t->frame_checked=g_frame-1;
+    if(said<12){ said++; LOG("gpu: a DMA copy wrote into texture %ux%u at %llx (frame %u): checking it at its next use\n",t->w,t->h,(unsigned long long)t->gva,g_frame); } } }
+
+/* a file was opened for the first time in the last ~15 s: sprites of the new scene are being written (by the CPU, so nothing tells us), look more often */
+extern volatile u32 g_romfs_epoch; static u32 g_rom_seen, g_rom_frame;
+static u32 poll_gap(u32 gap){ if(g_romfs_epoch!=g_rom_seen){ g_rom_seen=g_romfs_epoch; g_rom_frame=g_frame; } return (g_frame-g_rom_frame<900u && gap>6)? 6 : gap; }
+
 static u64 sample_hash(u64 gva, u64 len){
   u8 tmp[2048+128]; u32 n=0;
   if(len<=sizeof tmp){ gmem_read(gva,tmp,len); return fast_hash(tmp,len,7); }
-  gmem_read(gva,tmp,64); n=64; gmem_read(gva+len-64,tmp+n,64); n+=64;
-  u64 step=(len-32)/62; for(int i=0;i<62;i++){ gmem_read(gva+(u64)i*step,tmp+n,32); n+=32; }
-  return fast_hash(tmp,n,7); }
+  /* 62 probes in a megabyte missed a sprite written into one part of an atlas: nothing changed for the cheap check, the picture stayed
+     black until the full check, up to 2 s later. one probe per 4 KB page (at most 1024) now: a block written by the game is hit */
+  static u8 big[1024*32+256]; u32 np= (u32)(len/4096); if(np<62) np=62; if(np>1024) np=1024;
+  gmem_read(gva,big,64); n=64; gmem_read(gva+len-64,big+n,64); n+=64;
+  u64 step=(len-32)/np; for(u32 i=0;i<np;i++){ gmem_read(gva+(u64)i*step,big+n,32); n+=32; }
+  return fast_hash(big,n,7); }
 
 static int g_nosample=-1;
 /* range fully inside a compute result that didn't land in guest memory yet: copy gpu to gpu instead of waiting,

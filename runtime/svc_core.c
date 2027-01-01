@@ -910,6 +910,7 @@ static int opus_samples(const u8* d, u32 n, u32 rate){
 
 static void hwopus_destroy(SvcObj* o){
   HwOpus* h=(HwOpus*)o->data; if(!h || !h->dec) return;
+  LOG("audio: opus decoder closed\n");
 #ifndef SWR_NO_OPUS
   if(h->ms) opus_multistream_decoder_destroy((OpusMSDecoder*)h->dec); else opus_decoder_destroy((OpusDecoder*)h->dec);
 #endif
@@ -917,15 +918,17 @@ static void hwopus_destroy(SvcObj* o){
 
 static int hwopus_dec(SvcObj* o, IpcCtx* c){
   HwOpus* h=(HwOpus*)o->data;
+  { static int n; if(n<30){ n++; LOG("audio: opus decoder call, command %u\n",c->cmd); } }
+  { static u32 seen; if(c->cmd<32 && !(seen>>c->cmd&1)){ seen|=1u<<c->cmd; LOG("audio: opus decoder command %u (%s)\n",c->cmd,(c->cmd==0||(c->cmd>=2&&c->cmd<=9)&&c->cmd!=3)? "decodes" : "ignored"); } }
   switch(c->cmd){
     case 0: case 2: case 4: case 5: case 6: case 7: case 8: case 9: break;
     default: return 0;                                   /* SetContext and the rest: nothing to keep */
   }
   int perf= c->cmd>=4, reset= (c->cmd>=6 && (in32(c,0)&1));
   u64 ia,is,oa,os; buf_in(c,0,&ia,&is); buf_out(c,0,&oa,&os);
-  if(!ia || is<8){ out32(c,0); out32(c,0); if(perf) out64(c,0); return 0; }
+  if(!ia || is<8){ static int said; if(said<4){ said++; LOG("audio: opus decode (cmd %u) with no usable input: address %llx, %llu bytes\n",c->cmd,(unsigned long long)ia,(unsigned long long)is); } out32(c,0); out32(c,0); if(perf) out64(c,0); return 0; }
   const u8* in=GP(ia); u32 size=be32(in);
-  if((u64)size+8>is) return OPUS_ERR;
+  if((u64)size+8>is){ static int said; if(said<4){ said++; LOG("audio: opus packet says %u bytes but the input buffer is %llu\n",size,(unsigned long long)is); } return OPUS_ERR; }
   int smp=0;
 #ifndef SWR_NO_OPUS
   if(h->dec){
@@ -937,6 +940,7 @@ static int hwopus_dec(SvcObj* o, IpcCtx* c){
     { /* one line every 5 s: are packets being decoded at all, and is there sound in them */
       static u64 last, n; static int pk; n++; u32 cnt=(u32)smp*h->ch; if((u64)cnt*2>os) cnt=(u32)(os/2);
       const opus_int16* pp=(const opus_int16*)GP(oa); for(u32 i=0;i<cnt;i++){ int a=pp[i]<0? -pp[i] : pp[i]; if(a>pk) pk=a; }
+      { static unsigned shown; if(shown<6){ shown++; LOG("audio: opus decode #%u: cmd %u, packet %u bytes, %d samples per channel, loudest %d, output buffer %llu bytes\n",shown,c->cmd,size,smp,pk,(unsigned long long)os); } }
       u64 now=plat_ns(); if(!last) last=now;
       if(now-last>=5000000000ull){ LOG("audio: opus: %llu packets in %.1f s, loudest sample %d of 32767 (%u Hz, %u ch)\n",(unsigned long long)n,(double)(now-last)/1e9,pk,h->rate,h->ch); last=now; n=0; pk=0; } }
   } else
@@ -962,10 +966,13 @@ static SvcObj* hwopus_open(u32 rate, u32 ch, const u8* ms, int ex){
 #endif
   return o; }
 
+volatile u64 g_opus_tid;   /* the thread that opened a decoder: ipc.c traces its audio calls for a while */
 static int hwopus_disp(SvcObj* o, IpcCtx* c){
   u64 a,s;
+  { static int n; if(n<30){ n++; LOG("audio: opus manager command %u\n",c->cmd); } }
   switch(c->cmd){
-    case 0: case 4: out_obj(c,hwopus_open(in32(c,0),in32(c,4),NULL,0)); return 0;
+    case 0: case 4: { extern void swr_trace_guest(const char*); extern volatile u64 g_opus_tid; swr_trace_guest("the game opens an Opus decoder from"); { extern void swr_find_ptr(u64); swr_find_ptr(0x81E6BF0ull); } { KThread* kt=kthread_cur(); g_opus_tid= kt? kt->id : 0; } }
+      out_obj(c,hwopus_open(in32(c,0),in32(c,4),NULL,0)); return 0;
     case 2: case 6: buf_in(c,0,&a,&s); out_obj(c,hwopus_open(0,0,(a && s>=16)? GP(a) : NULL,c->cmd==6)); return 0;
     case 1: case 3: case 5: case 7: case 8: case 9: out32(c,0x10000); return 0;
   }

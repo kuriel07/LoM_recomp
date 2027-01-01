@@ -4,6 +4,7 @@
 /* fs: RomFS (built on the fly from an extracted romfs/ folder, or a romfs.bin), plus save data and SD card mapped
    to normal folders */
 #include "rt.h"
+volatile u32 g_romfs_epoch;   /* one more file opened for the first time: a scene is loading, gpu_gl.c polls textures faster for a while */
 #include <ctype.h>
 
 #define FS_NOTFOUND RC(2,1)
@@ -138,6 +139,7 @@ int romfs_read(u64 off, void* dst, u64 size){
   if(rraw){ pm_lock(&g_romlock); int r=plat_pread(rraw,d,size,off); pm_unlock(&g_romlock); return r<0? -1 : 0; }
   if(off<rmeta_size){ u64 n=rmeta_size-off; if(n>size) n=size; memcpy(d,rmeta+off,n); d+=n; off+=n; size-=n; }
   pm_lock(&g_romlock);
+  static u32* rd_cnt; static u64* rd_bytes; if(!rd_cnt && nrfiles>0){ rd_cnt=calloc((size_t)nrfiles,sizeof(u32)); rd_bytes=calloc((size_t)nrfiles,sizeof(u64)); }
   while(size){
     int lo=0, hi=nrfiles-1, k=-1;
     while(lo<=hi){ int m=(lo+hi)/2; if(rfiles[m].off<=off){ k=m; lo=m+1; } else hi=m-1; }
@@ -149,7 +151,9 @@ int romfs_read(u64 off, void* dst, u64 size){
 #ifdef SWR_HAVE_VP9
     { extern void vp9_note_file(const char* path); vp9_note_file(f->path); }
 #endif
-    if(!f->logged){ f->logged=1; LOG("romfs: %s (%.1f KB)\n",f->path+g_romdir_len,(double)f->size/1024.0); }
+    if(rd_cnt){ u32 cn=++rd_cnt[k]; rd_bytes[k]+=n;   /* sound files: how far the game gets reading them (streaming music reads in pieces) */
+      if(strstr(f->path,"/sound/") && (cn<=3 || (cn&(cn-1))==0)) LOG("romfs: read #%u of %s: %llu bytes at +%llu, %llu of %llu bytes so far\n",cn,f->path+g_romdir_len,(unsigned long long)n,(unsigned long long)(off-f->off),(unsigned long long)rd_bytes[k],(unsigned long long)f->size); }
+    if(!f->logged){ f->logged=1; g_romfs_epoch++; LOG("romfs: %s (%.1f KB)\n",f->path+g_romdir_len,(double)f->size/1024.0); }
     FILE* fp=rf_open(f->path);
     if(!fp || plat_pread(fp,d,n,off-f->off)<(int)n){ memset(d,0,n); }
     d+=n; off+=n; size-=n;

@@ -208,6 +208,9 @@ void ipc_handle(KThread* t, u32 handle, u64 msg_addr){
   }
   LOGV("IPC %s cmd %u\n",obj->name,c->cmd);
   c->rc=(u32)obj->dispatch(obj,c);
+  { extern volatile u64 g_opus_tid; static int ntr; if(g_opus_tid && ntr<120){ KThread* kt=kthread_cur();
+      if(kt && kt->id==g_opus_tid && (strstr(obj->name,"Audio")||strstr(obj->name,"Opus")||strstr(obj->name,"audren")||strstr(obj->name,"audout")||strstr(obj->name,"hwopus")||strstr(obj->name,"audctl"))){
+        ntr++; LOG("trace: the thread that opened the decoder (%llu) calls %s cmd %u -> %x\n",(unsigned long long)kt->id,obj->name,c->cmd,c->rc); } } }
   { u32 i=__atomic_fetch_add(&g_ipc_ring_n,1,__ATOMIC_RELAXED)&31; u32 in0=0,in1=0; memcpy(&in0,c->raw,4); memcpy(&in1,c->raw+4,4); snprintf(g_ipc_ring[i],80,"%s cmd %u (in %x %x) -> %x",obj->name,c->cmd,in0,in1,c->rc); }
   /* Switch 2 bring-up: the first 12 calls of every service command go to the log (window, display, GPU services) */
   if((g_title_id>>56)==0x04 && !getenv("SWR_TRACE_OFF")){ static u8 seen[4096]; u32 h=((u32)(uintptr_t)obj->name*2654435761u ^ c->cmd*40503u)>>20;

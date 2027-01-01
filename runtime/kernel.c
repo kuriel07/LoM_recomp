@@ -562,6 +562,20 @@ static void guest_backtrace(CPU* c){
     u64 lr=gr64(fp+8); WARN("   #%d %llx%s\n",i,(unsigned long long)lr,gsym(lr)); fp=gr64(fp); }
 }
 
+/* for tracing from service handlers: the guest call chain of the thread that is inside this svc right now */
+void swr_trace_guest(const char* why){ KThread* t=kthread_cur(); if(!t) return;
+  WARN("trace: %s (thread %llu)\n",why,(unsigned long long)t->id); guest_backtrace(&t->cpu); }
+
+/* where in guest memory is this function's address stored? (vtables: the neighbouring slots are the sibling virtual methods). once. */
+void swr_find_ptr(u64 target){
+  static int done; if(done) return; done=1; int hits=0;
+  for(u64 pg=0x0a000000ull; pg<0x0d000000ull && hits<4; pg+=0x1000){ MemBlock b; mem_query(pg,&b); if(b.state==MS_FREE || !(b.perm&PERM_R)){ pg=(b.addr+b.size>pg? b.addr+b.size : pg+0x1000)-0x1000; continue; }
+    for(u64 o=0;o<0x1000;o+=8) if(gr64(pg+o)==target){ hits++; u64 at=pg+o;
+      LOG("trace: %llx is stored at %llx; the slots around it (8 bytes each):\n",(unsigned long long)target,(unsigned long long)at);
+      for(int k=-8;k<=12;k++){ u64 v=gr64(at+(u64)(i64)k*8); const char* nm=gsym(v); LOG("  [%+3d] %llx%s%s%s\n",k,(unsigned long long)v,nm? "  " : "",nm? nm : "",k==0? "   <- this one" : ""); }
+      if(hits>=4) break; } }
+  if(!hits) LOG("trace: %llx is not stored anywhere in 0xa000000-0xd000000\n",(unsigned long long)target); }
+
 /* SDK functions we replace with native code. only calls that go through the dispatch table see this, so calls from
    the game into the sdk module (PLT), that's how games get to these. nn::hid::ShowController*: the controller
    applet. tomodachi life (SDK 20) aborts inside ShowControllerSupport with hid 710 (npad not connected) before the
@@ -931,6 +945,32 @@ static void swr_svc_(CPU* c, u32 imm){
     else if(ty==1) o= sub==0? used_memory() : 0x1000000ull;                                            /* pool used */
     else if(ty==2) o= sub==0? 1 : 0x50;                                                                  /* initial process id range */
     x[0]=0; x[1]=o; return; }
+  case 126: { /* private: patch_trace_codec.py puts "x9=address; svc 126" at the start of guest functions (and at labels). nothing else changes (x0.. stay).
+                 first call of each: its arguments. every 15 s: how many times each one was reached so far, to see what runs and what never does */
+    static u32 cnt[1024]; static u64 key[1024]; static u64 last; static int dump_left; int k=-1; for(int i=0;i<1024;i++){ if(key[i]==x[9] || !key[i]){ key[i]=x[9]; k=i; break; } }
+    if(k>=0){ u32 n=++cnt[k]; int many=(x[9]==0x82529A0ull||x[9]==0x82529E0ull||x[9]==0x81E6BA0ull||x[9]==0x81E6B60ull); if(n==1 || (many && n<=40)){ const char* nm=gsym(x[9]);
+      LOG("trace: %s [%llx] call #%u: x0=%llx x1=%llx x2=%llx x3=%llx x4=%llx lr=%llx thread %llu\n",nm? nm : "?",(unsigned long long)x[9],n,(unsigned long long)x[0],(unsigned long long)x[1],(unsigned long long)x[2],(unsigned long long)x[3],(unsigned long long)x[4],(unsigned long long)x[30],(unsigned long long)(t? t->id : 0)); } }
+    /* names behind the PLT stubs of the audio library: stub at F_8252A40 uses GOT slot +480 and every 16 bytes of stub is 8 bytes of GOT */
+    if(k>=0 && x[9]==0x81E7070ull && cnt[k]==1){ LOG("trace: GOT entries of the audio/library stubs (stub address = 8252A40 - (480 - offset) * 2):\n");
+      for(int off=240; off<=720; off+=8){ u64 v=gr64(147329024ull+off); const char* gn=gsym(v); u64 stub=0x8252A40ull-(u64)((480-off)*2); LOG("  GOT+%d  stub %llx -> %llx %s\n",off,(unsigned long long)stub,(unsigned long long)v,gn? gn : "(no symbol)"); } }
+    /* the sound engine's per player update (F_81E7070): what the player and its owner hold. 6 calls at the start, 6 more every 15 s */
+    if(k>=0 && x[9]==0x81E7070ull && (cnt[k]<=6 || dump_left>0)){ if(dump_left>0 && cnt[k]>6) dump_left--;
+      u64 th=x[0]; MemBlock b; mem_query(th,&b);
+      if(b.state!=MS_FREE && (b.perm&PERM_R)){ u64 ow=gr64(th+16); LOG("trace: F_81E7070 player %llx: byte+32=%02x flags+36=%08x owner(+16)=%llx decoder(+176)=%llx\n",(unsigned long long)th,(unsigned)(gr32(th+32)&0xFF),(unsigned)gr32(th+36),(unsigned long long)ow,(unsigned long long)gr64(th+176));
+        for(int r=0;r<28;r+=4) LOG("    +%02x: %016llx %016llx %016llx %016llx\n",r*8,(unsigned long long)gr64(th+r*8),(unsigned long long)gr64(th+r*8+8),(unsigned long long)gr64(th+r*8+16),(unsigned long long)gr64(th+r*8+24));
+        if(ow){ MemBlock o2; mem_query(ow,&o2); if(o2.state!=MS_FREE && (o2.perm&PERM_R)){ LOG("  owner %llx:\n",(unsigned long long)ow);
+          for(int r=0;r<16;r+=4) LOG("    +%02x: %016llx %016llx %016llx %016llx\n",r*8,(unsigned long long)gr64(ow+r*8),(unsigned long long)gr64(ow+r*8+8),(unsigned long long)gr64(ow+r*8+16),(unsigned long long)gr64(ow+r*8+24));
+          /* owner+16/+24/+32 look like a std::list: first node, last node, size. what are the nodes? and what does the iterator stub F_8252A40 (GOT entry +480) point at? */
+          for(int q=0;q<2;q++){ u64 nd=gr64(ow+16+q*8); MemBlock n2; mem_query(nd,&n2); if(nd && n2.state!=MS_FREE && (n2.perm&PERM_R)){ LOG("  node %llx (owner+%d):\n",(unsigned long long)nd,16+q*8);
+            for(int r=0;r<8;r+=4) LOG("    +%02x: %016llx %016llx %016llx %016llx\n",r*8,(unsigned long long)gr64(nd+r*8),(unsigned long long)gr64(nd+r*8+8),(unsigned long long)gr64(nd+r*8+16),(unsigned long long)gr64(nd+r*8+24)); } }
+          { u64 got=gr64(147329024ull+480); const char* gn=gsym(got); LOG("  F_8252A40 jumps to %llx %s\n",(unsigned long long)got,gn? gn : "(no symbol)"); } } } } }
+    u64 now=plat_ns(); if(!last) last=now;
+    if(now-last>=15000000000ull){ last=now; dump_left=6; char line[600]; int o=0, listed=0;
+      LOG("trace: call counts so far (address:count), functions never reached are missing\n");
+      for(int i=0;i<1024 && key[i];i++){ if(!cnt[i]) continue; o+=snprintf(line+o,sizeof line-o," %llx:%u",(unsigned long long)key[i],cnt[i]); listed++;
+        if(o>480){ LOG("trace:%s\n",line); o=0; } }
+      if(o) LOG("trace:%s\n",line); (void)listed; }
+    return; }
   default:
     WARN("SVC 0x%x not implemented (pc=%llx)\n",imm,(unsigned long long)c->pc);
     x[0]=R_NOTIMPL; return;

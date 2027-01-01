@@ -834,7 +834,14 @@ void dma_method(GpuChannel* ch, u32 m, u32 v){
     for(u32 y=0;y<lines;y++) for(u32 x=0;x<line_len;){ u32 xs=sx*(remap?bpp:1)+x, xd=dx*(remap?bpp:1)+x, n=16-(xs&15), m=16-(xd&15); if(m<n) n=m; if(n>line_len-x) n=line_len-x;
       u8 b[16]; gmem_read(src+bl_offset(xs,sy+y,sz_,swb,sh,sbh,sbd),b,n); gmem_write(dst+bl_offset(xd,dy+y,dz,dwb,dh,dbh,dbd),b,n); x+=n; }
   }
-  if(g_gl) gpu_gl_rt_reload(dst);
+  if(g_gl){ gpu_gl_rt_reload(dst);
+    /* the copy engine just wrote this memory: a texture cached over it is stale now. polling its hash left a new scene's sprites with the
+       last scene's pixels (wrong colours) or black until the next check, up to a few seconds for textures that had been stable */
+    extern void gpu_gl_tex_written(u64,u64);
+    u64 dsz; if(dst_linear) dsz=(lines? (u64)(lines-1)*pitch_out : 0)+line_len;
+    else { u32 wbb=dw*(remap?bpp:1); u64 gh=8u<<dbh; dsz=(((u64)wbb+63)&~63ull)*((dh+gh-1)/gh*gh); }
+    if(!dsz) dsz=(u64)line_len*(lines? lines : 1);
+    gpu_gl_tex_written(dst,dsz); }
   /* completion semaphore */
   u32 sem=(v>>3)&3;
   if(sem){ u64 sa=((u64)r[0x90]<<32)|r[0x91]; { extern void semdbg(const char*,u32,u64,u64,u32); semdbg("dma-rel",ch->id,sa,r[0x92],v); }

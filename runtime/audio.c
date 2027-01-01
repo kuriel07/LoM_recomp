@@ -315,6 +315,12 @@ static void queue_waves(Voice* v,const u8* vi,unsigned channels,unsigned format,
       if(start>=0 && end>start && (u64)end<=capacity && size<=(128ull<<20) && readable(addr,size)){
         Wave* w=&v->q[v->nq++]; w->addr=addr; w->size=size; w->start=start; w->end=end; w->loop=p[0x18]; w->slot=(u8)k; w->context=rd64(p+0x20); w->context_size=rd64(p+0x28); v->busy[k]=1; v->accepted_update[k]=ipc_serial;
         if(v->nq==1) ad_reset(v,0);
+      } else if(start==0 && end==0 && size<=(128ull<<20) && (!v->seen[k] || v->signature[k]!=sig || v->sent[k])){
+        /* an empty wave buffer: the game appends its 4 music buffers with no samples in them and waits for each to come back (GetReleasedWaveBuffer)
+           before it decodes into it and appends it again. there is nothing to play, so it counts as consumed at once. without this the game waited
+           forever, nothing was ever decoded and the music was silent */
+        v->consumed++; v->accepted_update[k]=ipc_serial;
+        { static int said; if(said<8){ said++; LOG("audio: empty wave buffer %d (%llu bytes of room): reported as consumed, the game fills it next\n",k,(unsigned long long)size); } }
       }
     }
     v->seen[k]=1; v->sent[k]=sent; v->signature[k]=sig;
@@ -327,6 +333,8 @@ int swr_audio_mix(SvcObj* o,const u8* voices,u32 count,u32 stride,const u8* reso
   memset(stereo,0,NF*2*sizeof(float)); if(count>NV || stride<0x170) return 0;
   AudioState* a=audio_state(o); if(!a) return 0;
   unsigned nm=mixes_size/0x930; if(nm>NM || mixes_size%0x930) nm=0;
+  static u32 fcnt[8]; static u64 sum_last; static float sum_peak; static unsigned sum_n; static int layout_said;
+  if(!layout_said){ layout_said=1; LOG("audio: audren layout: %u voices of %u bytes, mixes %u bytes (%s), sinks %u bytes, voice resources %u bytes\n",count,stride,mixes_size,nm? "known 0x930 layout" : "NOT a multiple of 0x930: direct stereo fallback",sinks_size,resources_size); }
   int map[NM]; const u8* mi[NM]; unsigned nbuf[NM]; memset(mi,0,sizeof mi); memset(nbuf,0,sizeof nbuf); for(int i=0;i<NM;i++) map[i]=-1;
   for(unsigned i=0;i<nm;i++){ const u8* p=mixes+i*0x930; u32 id=rd32(p+0x10),nb=rd32(p+8); if(p[0xc] && id<NM && nb>0 && nb<=NC){ map[id]=(int)i; mi[i]=p; nbuf[i]=nb; } }
   if(nm){ u32 cap=nm*NC*NF; if(a->mix_cap<cap){ float* t=realloc(a->mix,(size_t)cap*4); if(!t) return 0; a->mix=t; a->mix_cap=cap; }memset(a->mix,0,(size_t)cap*4); }
@@ -337,6 +345,10 @@ int swr_audio_mix(SvcObj* o,const u8* voices,u32 count,u32 stride,const u8* reso
     if(vi[9]){
       int was_empty=!v->nq,was_stopped=!v->was_playing;
       queue_waves(v,vi,channels,format,a->ipc_serial);
+      { /* the voice as the game describes it: log every change of play state of voices that are not mono ADPCM (music is PCM and stereo), and the first few of the others */
+        static u8 ls[NV]; static int nl_big, nl_adpcm; u8 st=vi[0xa]; int big= format!=6 || channels!=1;
+        if(ls[id]!=(u8)(st+1) && ((big && nl_big<80) || (!big && nl_adpcm<12))){ ls[id]=(u8)(st+1); if(big) nl_big++; else nl_adpcm++;
+          LOG("audio: voice %u in use: play_state=%u (0 started, 1 stopped, 2 paused) new=%u fmt=%u channels=%u rate=%u queued=%u first wave %d..%d (%llu bytes) mix=%u\n",id,(unsigned)st,(unsigned)vi[8],format,channels,rd32(vi+0xc),v->nq,v->nq? v->q[0].start : 0,v->nq? v->q[0].end : 0,(unsigned long long)(v->nq? v->q[0].size : 0),rd32(vi+0x58)); } }
       /* catch up quanta are time from before this IPC, a new sound can't get played during that time even if other
          voices are playing */
       if(v->nq && vi[0xa]==0 && (vi[8] || was_empty || was_stopped)) v->defer_blocks=a->update_blocks>1?a->update_blocks-1:0;
@@ -356,7 +368,8 @@ int swr_audio_mix(SvcObj* o,const u8* voices,u32 count,u32 stride,const u8* reso
           if(dest>=0 && cid<resources_size/0x70 && resources[cid*0x70+0x64]) for(unsigned k=0;k<nbuf[dest];k++) routing[ch][k]=rdf(resources+cid*0x70+4+k*4);
           else if(dest>=0){ routing[ch][ch<nbuf[dest]?ch:0]=channels==1?0.70710678f:1; if(channels==1 && nbuf[dest]>1) routing[ch][1]=0.70710678f; }
         }
-        {static unsigned starts; if(!v->was_logged && starts<128){
+        if(format<8) fcnt[format]++;
+        {static unsigned starts; if(!v->was_logged && (starts<128 || format!=6 || channels!=1) && starts<4096){
           Wave* w=&v->q[0]; LOG("audio: voice %u start fmt=%u channels=%u rate=%u volume=%.3f queued=%u samples=%d..%d bytes=%llu mix=%d\n",id,format,channels,rate,(double)vol,v->nq,w->start,w->end,(unsigned long long)w->size,dest); if(format==6){ const u8* raw=GP(w->addr); LOG("audio: ADPCM params=%llu readable=%d co=%d,%d,%d,%d first=%02x%02x%02x%02x%02x%02x%02x%02x reserved159=%u\n",(unsigned long long)esz,readable(extra,32),co[0],co[1],co[2],co[3],raw[0],raw[1],raw[2],raw[3],raw[4],raw[5],raw[6],raw[7],vi[0x159]); }starts++; v->was_logged=1; }}
         /* the renderer stores signed Q14 feedback with the sign already in it, so the denominator terms get added.
            subtracting them makes low pass filters blow up. history is kept per voice, channel and filter stage */
@@ -447,6 +460,10 @@ int swr_audio_mix(SvcObj* o,const u8* voices,u32 count,u32 stride,const u8* reso
     for(u32 i=0;i<a->neffects;i++){ const u8* e=a->effects[i].config; if(e[0]) LOG("audio: effect %u type=%u enabled=%u mix=%u order=%u%s\n",i,e[0],e[2],rd32(e+4),rd32(e+0x18),(e[0]==1 || e[0]==2 || e[0]==6)?"":" (DSP not implemented)"); }
   }
   if(active && !a->logged){ a->logged=1; LOG("audio: audren mixer active (%d voices, %u mixes), PCM/DSP-ADPCM, %s\n",active,nm,nm?"mix routing":"direct stereo fallback"); }
+  { float pk=0; for(unsigned j=0;j<NF*2;j++){ float x=fabsf(stereo[j]); if(x>pk) pk=x; } if(pk>sum_peak) sum_peak=pk; sum_n++;
+    u64 now=plat_ns(); if(!sum_last) sum_last=now;
+    if(now-sum_last>=5000000000ull){ LOG("audio: audren 5 s: %u updates, loudest mix %.4f, voices playing per update by format (pcm8 %u, pcm16 %u, pcm24 %u, pcm32 %u, float %u, adpcm %u)\n",sum_n,(double)sum_peak,fcnt[1]/(sum_n?sum_n:1),fcnt[2]/(sum_n?sum_n:1),fcnt[3]/(sum_n?sum_n:1),fcnt[4]/(sum_n?sum_n:1),fcnt[5]/(sum_n?sum_n:1),fcnt[6]/(sum_n?sum_n:1));
+      sum_last=now; sum_peak=0; sum_n=0; memset(fcnt,0,sizeof fcnt); } }
   if(a->update_blocks) a->update_blocks--;
   a->updates++; return active;
 }
